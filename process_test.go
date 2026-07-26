@@ -22,11 +22,13 @@ const psOut = `  PID COMM
   606 /Applications/Cisco/Cisco Secure Client - Socket Filter.app/Contents/MacOS/Cisco Secure Client - Socket Filter
   607 /opt/cisco/secureclient/bin/vpnui
   700 /usr/bin/vim
+  701 /Users/someone/bin/vpnui
 `
 
 // The critical guarantee: the daemon and the system extension must never be
-// selected for termination. They live outside /Applications/Cisco/, so the
-// path rule excludes them structurally.
+// selected for termination. The system extension lives outside every matched
+// directory; the daemon lives under /opt/cisco/, which only `vpnui` is matched
+// under, and its basename is not `vpnui`.
 func TestParseGUIProcsNeverSelectsDaemons(t *testing.T) {
 	forbidden := []string{
 		"vpnagentd",
@@ -36,6 +38,7 @@ func TestParseGUIProcsNeverSelectsDaemons(t *testing.T) {
 		"Notification",
 		"launchd",
 		"vim",
+		"/Users/", // a user's own vpnui, outside every install directory
 	}
 	for _, p := range parseGUIProcs(psOut) {
 		for _, bad := range forbidden {
@@ -64,6 +67,30 @@ func TestParseGUIProcsSelectsBothClientGenerations(t *testing.T) {
 	for pid, seen := range wantPIDs {
 		if !seen {
 			t.Errorf("pid %d was not selected", pid)
+		}
+	}
+}
+
+// A bare `vpnui` basename used to match with no directory constraint at all, so
+// a user's own ~/bin/vpnui would have been SIGTERMed then SIGKILLed.
+func TestIsGUIProcessRequiresAnInstallDirectory(t *testing.T) {
+	cases := []struct {
+		exe  string
+		want bool
+	}{
+		{"/opt/cisco/secureclient/bin/vpnui", true},
+		{"/opt/cisco/anyconnect/bin/vpnui", true},
+		{"/Applications/Cisco/Cisco Secure Client.app/Contents/MacOS/vpnui", true},
+		{"/tmp/vpnui", false},
+		{"/Users/someone/bin/vpnui", false},
+		{"./vpnui", false},
+		// The daemon lives under /opt/cisco/ too; only the basename keeps it out.
+		{"/opt/cisco/secureclient/bin/vpnagentd", false},
+		{"/opt/cisco/anyconnect/bin/vpnagentd", false},
+	}
+	for _, c := range cases {
+		if got := isGUIProcess(c.exe); got != c.want {
+			t.Errorf("isGUIProcess(%q) = %v, want %v", c.exe, got, c.want)
 		}
 	}
 }

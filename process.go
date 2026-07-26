@@ -9,9 +9,16 @@ package main
 // Selection is by install directory plus an explicit exclusion list, never by
 // the GUI's product name, because that name changed between AnyConnect 4.x
 // ("Cisco AnyConnect Secure Mobility Client") and Secure Client 5.x ("Cisco
-// Secure Client") and may change again. vpnagentd (/opt/cisco/...) and the
-// acsockext system extension (/Library/SystemExtensions/...) sit outside the
-// matched directory, so they cannot be selected however the list evolves.
+// Secure Client") and may change again. The one exception is the basename
+// `vpnui`, which is the GUI executable itself — and it too is only matched under
+// an install directory (/opt/cisco/ or /Applications/Cisco/), never wherever it
+// happens to be found on PATH.
+//
+// The acsockext system extension (/Library/SystemExtensions/...) sits outside
+// every matched directory. vpnagentd lives under /opt/cisco/, which the vpnui
+// clause does consult, but its basename is not `vpnui`, so it can never be
+// selected; the "never kill the daemon" guarantee comes from that plus the
+// /Applications/Cisco/ prefix, not from the exclusion list being exhaustive.
 
 import (
 	"errors"
@@ -30,7 +37,11 @@ type proc struct {
 
 func (p proc) name() string { return path.Base(p.path) }
 
-const guiAppDir = "/Applications/Cisco/"
+const (
+	guiAppDir = "/Applications/Cisco/"
+	// guiCLIDir is where the client's own bin/ lives; vpnui ships there.
+	guiCLIDir = "/opt/cisco/"
+)
 
 // guiExclude are helpers that also live under guiAppDir but are not the GUI
 // front end and must be left alone.
@@ -40,7 +51,12 @@ var guiExclude = []string{
 }
 
 func isGUIProcess(exe string) bool {
-	if strings.EqualFold(path.Base(exe), "vpnui") {
+	// vpnui is the GUI's own executable name, but only when it is the installed
+	// one: a user's ~/bin/vpnui must never be signalled. The realistic path is
+	// /opt/cisco/secureclient/bin/vpnui. Note this clause never reaches
+	// vpnagentd or acsockext — their basenames are not "vpnui".
+	if strings.EqualFold(path.Base(exe), "vpnui") &&
+		(strings.HasPrefix(exe, guiCLIDir) || strings.HasPrefix(exe, guiAppDir)) {
 		return true
 	}
 	if !strings.HasPrefix(exe, guiAppDir) {
@@ -84,7 +100,9 @@ func parseGUIProcs(psOut string) []proc {
 }
 
 func guiProcesses() []proc {
-	out, err := exec.Command("ps", "-Ao", "pid,comm").Output()
+	// Absolute path: a PATH that lacks or shadows `ps` would otherwise silently
+	// degrade the GUI check to "none found".
+	out, err := exec.Command("/bin/ps", "-Ao", "pid,comm").Output()
 	if err != nil {
 		info("warning: could not list processes to check for the GUI client: %v", err)
 		return nil

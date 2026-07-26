@@ -105,6 +105,45 @@ func wantExitCode(t *testing.T, err error, code int) *exitErr {
 	return ee
 }
 
+// The Cisco client's own exit code must not be forwarded: `anyconnect
+// disconnect` returning 2 would read as "authentication failed" against the
+// documented contract, where 2/3/4 belong to connect.
+func TestCmdSimpleDoesNotForwardTheClientExitCode(t *testing.T) {
+	vpn := fakeVPN(t, "simple", "Connected:vpn.example.com")
+
+	read := captureStdout(t)
+	// The fake client exits 2 for an unrecognised subcommand, like the real one.
+	code := cmdSimpleWith(vpn, "bogus")
+	out := read()
+
+	if code != 1 {
+		t.Errorf("cmdSimpleWith(bogus) = %d, want 1 (not the client's own 2)", code)
+	}
+	// The client's diagnostic must still reach the user.
+	if !strings.Contains(out, "usage: vpn") {
+		t.Errorf("stdout = %q, want the client's own output printed", out)
+	}
+}
+
+func TestCmdSimpleReturnsZeroOnSuccess(t *testing.T) {
+	vpn := fakeVPN(t, "simple", "Connected:vpn.example.com")
+	read := captureStdout(t)
+	code := cmdSimpleWith(vpn, "state")
+	out := read()
+	if code != 0 {
+		t.Errorf("cmdSimpleWith(state) = %d, want 0", code)
+	}
+	if !strings.Contains(out, "state: Connected") {
+		t.Errorf("stdout = %q, want the client's state output", out)
+	}
+}
+
+func TestUsageListsTheVersionFlag(t *testing.T) {
+	if !strings.Contains(usage, "--version") || !strings.Contains(usage, "-V") {
+		t.Errorf("usage does not mention --version/-V:\n%s", usage)
+	}
+}
+
 func TestConnectSucceedsFromDisconnected(t *testing.T) {
 	vpn := fakeVPN(t, "simple", "Disconnected")
 	p := testProfile(t, "vpn.example.com", 20*time.Second)

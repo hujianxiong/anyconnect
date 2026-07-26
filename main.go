@@ -675,11 +675,23 @@ func cmdConnect(profileName string, verbose, force bool) int {
 	return 1
 }
 
+// cmdSimple forwards a read-only/teardown subcommand to the client. It does not
+// propagate the client's own exit code: those codes collide with anyconnect's
+// contract (the client exiting 2 would read as "authentication failed"). The
+// client's output is printed for diagnosis, so nothing the user needs is lost.
 func cmdSimple(args ...string) int {
-	vpn := findVPN()
+	return cmdSimpleWith(findVPN(), args...)
+}
+
+// cmdSimpleWith is cmdSimple with the client path injected, so the exit-code
+// mapping can be tested against the fake client.
+func cmdSimpleWith(vpn string, args ...string) int {
 	code, out := run(vpn, args...)
 	fmt.Print(out)
-	return code
+	if code != 0 {
+		return 1
+	}
+	return 0
 }
 
 func cmdList() int {
@@ -729,9 +741,11 @@ usage:
   anyconnect list             list profiles
   anyconnect otp <profile>    print the current one-time passcode
   anyconnect init             create the config from the template
+  anyconnect --version | -V   print the build version
 
 exit codes: 0 ok  1 config/usage  2 auth or verification  3 timeout
             4 the GUI client is holding the client API
+            2, 3 and 4 are specific to connect
 `
 
 func main() {

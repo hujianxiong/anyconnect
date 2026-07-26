@@ -18,6 +18,7 @@ type fakeEnv struct {
 	guisCalls     int
 	killed        []int
 	killErr       error
+	killErrFor    map[int]error // per-pid override, for partial-failure cases
 	confirmReply  bool
 	confirmCalls  int
 	confirmed     []string
@@ -46,6 +47,9 @@ func (f *fakeEnv) env() env {
 			return f.procs
 		},
 		kill: func(pid int) error {
+			if err, ok := f.killErrFor[pid]; ok {
+				return err
+			}
 			if f.killErr != nil {
 				return f.killErr
 			}
@@ -267,6 +271,54 @@ func TestPreflightNoGUIAsksNothing(t *testing.T) {
 	}
 	if f.confirmCalls != 0 {
 		t.Errorf("confirm called %d times with no GUI running, want 0", f.confirmCalls)
+	}
+}
+
+// killGUI used to return true if *any* kill succeeded. With two GUI processes
+// and one failure the survivor still holds the client API, so the caller must be
+// told the GUI was not dealt with.
+func TestKillGUIReportsFailureWhenOnlySomeKillsSucceed(t *testing.T) {
+	const app = guiAppDir + "Cisco Secure Client.app/Contents/MacOS/Cisco Secure Client"
+	procs := []proc{{pid: 601, path: app}, {pid: 602, path: app}}
+	f := &fakeEnv{
+		states:     []clientState{{connected: false}},
+		procs:      procs,
+		killErrFor: map[int]error{601: errors.New("operation not permitted")},
+	}
+	if killGUI(procs, f.env(), true) {
+		t.Error("killGUI = true, want false when one process could not be ended")
+	}
+	// The second process must still have been attempted, not short-circuited.
+	if len(f.killed) != 1 || f.killed[0] != 602 {
+		t.Errorf("killed = %v, want [602] — every process must be attempted", f.killed)
+	}
+}
+
+func TestKillGUISucceedsWhenEveryKillSucceeds(t *testing.T) {
+	const app = guiAppDir + "Cisco Secure Client.app/Contents/MacOS/Cisco Secure Client"
+	procs := []proc{{pid: 601, path: app}, {pid: 602, path: app}}
+	f := &fakeEnv{states: []clientState{{connected: false}}, procs: procs}
+	if !killGUI(procs, f.env(), true) {
+		t.Error("killGUI = false, want true when every process was ended")
+	}
+	if len(f.killed) != 2 {
+		t.Errorf("killed = %v, want both pids", f.killed)
+	}
+}
+
+// The user is approving a signal to a specific executable, so the prompt must
+// name the full path, not just the basename.
+func TestKillGUIPromptNamesTheFullPath(t *testing.T) {
+	const app = guiAppDir + "Cisco Secure Client.app/Contents/MacOS/Cisco Secure Client"
+	procs := []proc{{pid: 601, path: app}}
+	f := &fakeEnv{states: []clientState{{connected: false}}, procs: procs,
+		confirmReply: false}
+	killGUI(procs, f.env(), false)
+	if f.confirmCalls != 1 {
+		t.Fatalf("confirm called %d times, want 1", f.confirmCalls)
+	}
+	if !strings.Contains(f.confirmed[0], app) {
+		t.Errorf("prompt = %q, want it to contain the full path %q", f.confirmed[0], app)
 	}
 }
 

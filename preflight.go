@@ -98,25 +98,29 @@ func preflight(p *profile, e env, force bool) (bool, error) {
 	return false, nil
 }
 
-// killGUI reports whether the GUI front end was ended.
+// killGUI reports whether *every* GUI process was ended. A partial success is a
+// failure: one survivor still holds the client API, and reporting true made the
+// caller skip its own sweep and hand the connect a guaranteed exit 4 or timeout.
 func killGUI(procs []proc, e env, force bool) bool {
+	// The full path, not just the basename: the user is approving a signal to a
+	// specific executable and must be able to see which one.
 	names := make([]string, 0, len(procs))
 	for _, pr := range procs {
-		names = append(names, fmt.Sprintf("%s (pid %d)", pr.name(), pr.pid))
+		names = append(names, fmt.Sprintf("%s (pid %d)", pr.path, pr.pid))
 	}
 	if !force && !e.confirm(fmt.Sprintf(
 		"the Cisco GUI client is running (%s) and will block the CLI. "+
 			"Close it and continue?", strings.Join(names, ", "))) {
 		return false
 	}
-	ended := false
+	ended := true
 	for _, pr := range procs {
 		if err := e.kill(pr.pid); err != nil {
-			info("could not close %s (pid %d): %v", pr.name(), pr.pid, err)
+			info("could not close %s (pid %d): %v", pr.path, pr.pid, err)
+			ended = false
 			continue
 		}
-		info("closed %s (pid %d)", pr.name(), pr.pid)
-		ended = true
+		info("closed %s (pid %d)", pr.path, pr.pid)
 	}
 	return ended
 }

@@ -128,12 +128,26 @@ prompt is anomalous and is **declined** (`n` + `fatal`).
   values and `newProfile` rejects a missing `tls`, because the old silent
   default meant "accept any certificate".
 - Exit codes are contractual: `0` ok, `1` config/usage, `2` auth or
-  verification, `3` timeout, `4` GUI conflict.
+  verification, `3` timeout, `4` GUI conflict. `2`/`3`/`4` belong to `connect`
+  only: `cmdSimple` (`disconnect`, `status`) deliberately does **not** forward
+  the Cisco client's own exit code — it prints the client's output and maps any
+  non-zero to `1`, so a client exiting `2` cannot read as "authentication
+  failed".
 - The version is injected with `-ldflags "-X main.version=..."`; an
   uninjected build reports `dev`.
-- Never terminate `vpnagentd` or the `acsockext` system extension. `process.go`
-  only matches under `/Applications/Cisco/`, which excludes them structurally —
-  keep it that way.
+- Never terminate `vpnagentd` or the `acsockext` system extension.
+  `isGUIProcess` matches two things: anything under `/Applications/Cisco/` that
+  is not in `guiExclude`, and the basename `vpnui` **when it is under
+  `/opt/cisco/` or `/Applications/Cisco/`** (the real path is
+  `/opt/cisco/secureclient/bin/vpnui`; the directory constraint is what stops a
+  user's own `~/bin/vpnui` from being signalled). `acsockext`
+  (`/Library/SystemExtensions/…`) is outside both prefixes; `vpnagentd` is under
+  `/opt/cisco/` but its basename is not `vpnui`, so it can never be selected.
+  Keep both guards — the daemon exclusion is structural, not a name list.
+- `guiProcesses` runs `/bin/ps` by absolute path: resolving it via `PATH` would
+  let a missing or shadowed `ps` silently degrade the check to "no GUI found".
+- `killGUI` returns true only when **every** GUI process was ended. A partial
+  success is a failure — one survivor still holds the client API.
 - All tests run offline: `go test ./...` needs no VPN and no Cisco client.
   `connect()` is exercised end-to-end against `testdata/fakevpn.sh`, which
   `startPTY` runs in place of the real binary.

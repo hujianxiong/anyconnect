@@ -46,7 +46,7 @@ anyconnect status           # show VPN state
 anyconnect list             # list profiles (and which require an OTP)
 anyconnect otp <profile>    # print the current 6-digit code (debugging)
 anyconnect init             # create the config from the template
-anyconnect --version        # print the build version
+anyconnect --version        # print the build version (also -V)
 ```
 
 ## Profile fields (`~/.anyconnectconfig.ini`)
@@ -94,6 +94,11 @@ a warning that it could not be confirmed.
 | `2` | authentication failed, or the connection could not be verified |
 | `3` | timed out |
 | `4` | the GUI client is holding the client API |
+
+Codes `2`, `3` and `4` are specific to `connect`. The other subcommands return
+only `0` or `1`: `disconnect` and `status` forward the Cisco client's output for
+diagnosis but map any non-zero client exit to `1`, so a client that exits `2`
+never reads as "authentication failed".
 
 ## Build & test
 
