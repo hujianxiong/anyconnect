@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -472,8 +473,18 @@ func decide(buf string, p *profile, st *pstate) (reply, bool) {
 	return reply{}, false
 }
 
+// scrub masks every secret in text. Replacement is longest-first, which is not
+// cosmetic: the default flow sends password+OTP as one reply, so the password is
+// a *prefix* of a longer secret. Replacing in slice order let the short secret
+// consume its own prefix and leave the live passcode visible in the -v
+// transcript ("Password: ********358462"). The caller's slice is not mutated.
 func scrub(text string, secrets []string) string {
-	for _, s := range secrets {
+	ordered := make([]string, len(secrets))
+	copy(ordered, secrets)
+	sort.Slice(ordered, func(i, j int) bool {
+		return len(ordered[i]) > len(ordered[j])
+	})
+	for _, s := range ordered {
 		if s != "" {
 			text = strings.ReplaceAll(text, s, "********")
 		}

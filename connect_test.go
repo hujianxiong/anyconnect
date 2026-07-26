@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -45,6 +46,39 @@ func testProfile(t *testing.T, url string, timeout time.Duration) *profile {
 	return p
 }
 
+// captureStdout redirects os.Stdout to a pipe and returns a function that
+// restores it and yields everything written. The -v transcript is the only thing
+// connect() writes to stdout, so this is how it is inspected.
+func captureStdout(t *testing.T) func() string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	saved := os.Stdout
+	os.Stdout = w
+	restored := false
+	restore := func() {
+		if !restored {
+			os.Stdout, restored = saved, true
+			_ = w.Close()
+		}
+	}
+	t.Cleanup(restore)
+
+	got := make(chan string, 1)
+	go func() {
+		b, _ := io.ReadAll(r)
+		got <- string(b)
+	}()
+	return func() string {
+		restore()
+		s := <-got
+		_ = r.Close()
+		return s
+	}
+}
+
 func wantExitCode(t *testing.T, err error, code int) *exitErr {
 	t.Helper()
 	if err == nil {
@@ -81,6 +115,47 @@ func TestConnectDoesNotTrustAConnectedBanner(t *testing.T) {
 		!strings.Contains(ee.msg, "new.example.com") {
 		t.Errorf("message = %q, want it to name both the actual and requested hosts",
 			ee.msg)
+	}
+}
+
+// The critical regression, end to end: with no `secondpassword` the reply is
+// password+OTP, the pty echoes it, and scrub used to destroy the long secret by
+// replacing its own password prefix first — printing the live passcode in clear.
+func TestConnectVerboseDoesNotLeakTheOneTimePasscode(t *testing.T) {
+	vpn := fakeVPN(t, "simple", "Disconnected")
+
+	const seed = "JBSWY3DPEHPK3PXP"
+	p, err := newProfile("t", map[string]string{
+		"url": "vpn.example.com", "username": "alice", "password": "hunter2",
+		"secret": seed, "tls": "true",
+	})
+	if err != nil {
+		t.Fatalf("newProfile: %v", err)
+	}
+	p.timeout = 20 * time.Second
+
+	savedNow := nowFunc
+	nowFunc = func() time.Time { return time.Unix(1_700_000_000, 0) }
+	t.Cleanup(func() { nowFunc = savedNow })
+	code := totp(seed)
+
+	read := captureStdout(t)
+	cerr := connect(vpn, p, true)
+	transcript := read()
+
+	if cerr != nil {
+		t.Fatalf("connect = %v, want nil", cerr)
+	}
+	// Without this the test would pass vacuously if the pty never echoed the
+	// reply: it proves a secret really did reach the transcript and was masked.
+	if !strings.Contains(transcript, "********") {
+		t.Fatalf("transcript = %q, want it to contain a masked secret", transcript)
+	}
+	if strings.Contains(transcript, code) {
+		t.Errorf("transcript = %q, want the one-time passcode %s masked", transcript, code)
+	}
+	if strings.Contains(transcript, "hunter2") {
+		t.Errorf("transcript = %q, want the password masked", transcript)
 	}
 }
 
