@@ -40,11 +40,13 @@ anyconnect <profile>
 ```bash
 anyconnect <profile>        # connect (shorthand for `connect <profile>`)
 anyconnect connect <p> -v   # connect, echoing the password-masked dialogue
+anyconnect connect <p> -y   # connect, closing a running GUI client without asking
 anyconnect disconnect       # drop the active VPN
 anyconnect status           # show VPN state
 anyconnect list             # list profiles (and which require an OTP)
 anyconnect otp <profile>    # print the current 6-digit code (debugging)
 anyconnect init             # create the config from the template
+anyconnect --version        # print the build version
 ```
 
 ## Profile fields (`~/.anyconnectconfig.ini`)
@@ -55,16 +57,50 @@ anyconnect init             # create the config from the template
 | `username`       | login user |
 | `password`       | login password |
 | `secret`         | TOTP base32 seed → 6-digit dynamic code; empty = no OTP |
-| `tls`            | `false` = self-signed/untrusted cert → auto-accept the warning; `true` = cert is valid (no warning expected) |
+| `tls`            | **required.** `false` = self-signed/untrusted cert → auto-accept the warning; `true` = cert is valid (no warning expected) |
 | `group`          | tunnel group (only if the server asks) |
 | `secondpassword` | `true` = OTP typed at a separate second prompt; default = OTP appended to the password in one field |
+| `timeout`        | seconds to wait for the connection (optional, default 90) |
 
 See `config.example.ini`. Section names must be unique.
+
+## Switching profiles, and the GUI client
+
+`anyconnect <profile>` checks what the client is already doing before it tries
+to connect:
+
+- **Already connected to that profile's server** — reports it and exits 0
+  without touching the tunnel, so the command is safe to repeat in a script.
+- **Connected to a different server** — disconnects, waits for the tunnel to
+  drop, then connects to the requested one. No manual `disconnect` needed.
+- **The Cisco GUI client is running** — it holds an exclusive slot on the
+  client API, so the CLI cannot connect. `anyconnect` offers to close it and
+  continue; `-y` skips the question. Closing the GUI does not drop an
+  established tunnel, which belongs to the `vpnagentd` daemon. `vpnagentd` and
+  the socket-filter system extension are never touched.
+
+Success is decided by comparing the server actually connected to against the
+one the profile names — not by matching the client's output, whose wording
+differs between AnyConnect 4.x and Secure Client 5.x. If the installed client
+does not report the server name, the connection is reported as successful with
+a warning that it could not be confirmed.
+
+## Exit codes
+
+| Code | Meaning |
+|------|---------|
+| `0` | connected (including "already connected") |
+| `1` | config or usage error |
+| `2` | authentication failed, or the connection could not be verified |
+| `3` | timed out |
+| `4` | the GUI client is holding the client API |
 
 ## Build & test
 
 ```bash
-go test ./...                 # offline tests: TOTP vector + prompt state machine
+go test ./...                 # offline: TOTP, decide(), client/process parsers,
+                              # preflight branches, and connect() end-to-end
+                              # against testdata/fakevpn.sh
 go build -o anyconnect .      # local binary
 ./build-pkg.sh 1.0.0          # universal binary + .pkg installer
 ```
