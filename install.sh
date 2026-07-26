@@ -1,36 +1,40 @@
 #!/usr/bin/env bash
-# Install `anyconnect` as a global command on macOS.
+# Build and install `anyconnect` from source on macOS. For distribution to
+# other Macs use ./build-pkg.sh instead, which produces a signable .pkg.
 set -euo pipefail
 
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SRC="$SRC_DIR/anyconnect.py"
 BIN="/usr/local/bin/anyconnect"
-CFG_DIR="$HOME/.config/anyconnect"
-CFG="$CFG_DIR/config.ini"
+CFG="$HOME/.anyconnectconfig.ini"
 
-if [ ! -f "$SRC" ]; then
-  echo "error: $SRC not found" >&2; exit 1
+if ! command -v go >/dev/null 2>&1; then
+  echo "error: Go is required to build from source. Install Go, or use the .pkg" >&2
+  echo "       produced by ./build-pkg.sh, which needs no toolchain to install." >&2
+  exit 1
 fi
-chmod +x "$SRC"
 
-# Symlink (so future `git pull` updates apply automatically).
-echo "Linking $BIN -> $SRC"
+echo "Building anyconnect"
+VERSION="$(git -C "$SRC_DIR" describe --tags --always --dirty 2>/dev/null || echo dev)"
+( cd "$SRC_DIR" && CGO_ENABLED=0 go build -trimpath \
+    -ldflags "-s -w -X main.version=$VERSION" -o "$SRC_DIR/anyconnect" . )
+
+echo "Installing $BIN"
 if [ -w "$(dirname "$BIN")" ]; then
-  ln -sf "$SRC" "$BIN"
+  install -m 0755 "$SRC_DIR/anyconnect" "$BIN"
 else
   echo "(needs sudo to write /usr/local/bin)"
-  sudo ln -sf "$SRC" "$BIN"
+  sudo install -m 0755 "$SRC_DIR/anyconnect" "$BIN"
 fi
 
 # Seed the config on first install only; never overwrite real secrets.
-mkdir -p "$CFG_DIR"
+# This must be the path the binary actually reads: $ANYCONNECT_CONFIG, then
+# ~/.anyconnectconfig.ini, then ./config.ini.
 if [ ! -f "$CFG" ]; then
   cp "$SRC_DIR/config.example.ini" "$CFG"
   echo "Created $CFG — edit it with your real passwords/secrets."
 fi
 chmod 600 "$CFG" 2>/dev/null || true
 
-# Verify the Cisco client is present.
 if [ -x /opt/cisco/secureclient/bin/vpn ] || [ -x /opt/cisco/anyconnect/bin/vpn ]; then
   echo "Cisco Secure Client found."
 else
