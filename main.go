@@ -312,6 +312,10 @@ var (
 		`connected to |vpn connection established|connection established|已连接)`)
 	failureRE = regexp.MustCompile(`(?i)(login (failed|denied)|authentication failed|` +
 		`connection attempt has failed|access denied|the vpn connection failed)`)
+	// The GUI front end holds an exclusive slot on the client API. The wording
+	// names the product ("AnyConnect" in 4.x, "Secure Client" in 5.x), so match
+	// only the parts that do not.
+	guiConflictRE = regexp.MustCompile(`(?i)connect not available|another .*application is running`)
 )
 
 type pstate struct {
@@ -354,14 +358,23 @@ func groupAnswer(buf string, p *profile) string {
 	return p.group
 }
 
-// decide returns (line, label, ok): the line to send in reply to the trailing
-// prompt. Driven by what the server asks (not a fixed order); cert/group/OTP are
+// reply is what to send in answer to a prompt. sensitive marks replies that
+// must never appear in the -v transcript, which includes the passcode
+// generated for this session.
+type reply struct {
+	line      string
+	label     string
+	sensitive bool
+}
+
+// decide returns the reply to the trailing prompt and whether it recognised
+// one. Driven by what the server asks (not a fixed order); cert/group/OTP are
 // matched before the generic username/password so a specific prompt wins. It
 // may set st.fatal. Matches only the last line and tolerates `[default]`.
-func decide(buf string, p *profile, st *pstate) (string, string, bool) {
+func decide(buf string, p *profile, st *pstate) (reply, bool) {
 	line := lastLine(buf)
 	if !promptReady(line) {
-		return "", "", false
+		return reply{}, false
 	}
 	low := strings.ToLower(line)
 
@@ -370,11 +383,11 @@ func decide(buf string, p *profile, st *pstate) (string, string, bool) {
 	//    so an untrusted prompt is anomalous and we decline.
 	if certRE.MatchString(buf) {
 		if !p.tlsTrusted {
-			return "y", "accept untrusted certificate (tls=false)", true
+			return reply{line: "y", label: "accept untrusted certificate (tls=false)"}, true
 		}
 		st.fatal = "got an untrusted-certificate prompt but tls=true (cert " +
 			"should be valid); declined. Set tls=false if you trust this server."
-		return "n", "decline unexpected untrusted certificate", true
+		return reply{line: "n", label: "decline unexpected untrusted certificate"}, true
 	}
 
 	// 2. Tunnel group (numbered menu -> index, else name, else default).
@@ -385,26 +398,26 @@ func decide(buf string, p *profile, st *pstate) (string, string, bool) {
 		if ans != "" {
 			label = "group=" + ans
 		}
-		return ans, label, true
+		return reply{line: ans, label: label}, true
 	}
 
 	// 3. Explicit one-time passcode / second password / challenge prompt.
 	if otpRE.MatchString(low) {
 		if p.secret == "" {
-			return "", "otp (none configured)", true
+			return reply{label: "otp (none configured)"}, true
 		}
 		if st.otpSent {
 			st.fatal = "OTP was rejected (the server asked for it again)"
-			return "", "otp rejected", true
+			return reply{label: "otp rejected"}, true
 		}
 		st.otpSent = true
-		return totp(p.secret), "one-time passcode", true
+		return reply{line: totp(p.secret), label: "one-time passcode", sensitive: true}, true
 	}
 
 	// 4. Username.
 	if userRE.MatchString(low) && !st.userSent {
 		st.userSent = true
-		return p.username, "username", true
+		return reply{line: p.username, label: "username"}, true
 	}
 
 	// 5. Password prompt.
@@ -417,26 +430,28 @@ func decide(buf string, p *profile, st *pstate) (string, string, bool) {
 			// code. Otherwise send just the login password.
 			if p.secret != "" && !p.secondPassword {
 				st.otpSent = true
-				return p.password + totp(p.secret), "password + one-time passcode", true
+				return reply{line: p.password + totp(p.secret),
+					label: "password + one-time passcode", sensitive: true}, true
 			}
-			return p.password, "password", true
+			return reply{line: p.password, label: "password", sensitive: true}, true
 		}
 		// A later password prompt: only the secondpassword flow expects the OTP
 		// at a separate prompt; otherwise the server rejected what we sent.
 		if p.secret != "" && p.secondPassword && !st.otpSent {
 			st.otpSent = true
-			return totp(p.secret), "one-time passcode (2nd password prompt)", true
+			return reply{line: totp(p.secret),
+				label: "one-time passcode (2nd password prompt)", sensitive: true}, true
 		}
 		st.fatal = "server re-prompted for a password — credentials or OTP rejected"
-		return "", "credentials rejected", true
+		return reply{label: "credentials rejected"}, true
 	}
 
 	// 6. Generic yes/no continue.
 	if strings.Contains(low, "[y/n]") ||
 		strings.HasSuffix(strings.TrimRight(low, " \t\r"), "?") {
-		return "y", "accept prompt", true
+		return reply{line: "y", label: "accept prompt"}, true
 	}
-	return "", "", false
+	return reply{}, false
 }
 
 func scrub(text string, secrets []string) string {
@@ -511,10 +526,15 @@ loop:
 			}
 		case <-idle.C:
 			// No output for a moment: the client is likely waiting at a prompt.
-			line, label, ok := decide(buf.String(), p, st)
+			r, ok := decide(buf.String(), p, st)
 			if ok {
-				info("-> %s", label)
-				master.WriteString(line + "\n")
+				info("-> %s", r.label)
+				if r.sensitive && r.line != "" {
+					// The pty echoes what we type, so the code we just
+					// generated would otherwise land in the -v transcript.
+					secrets = append(secrets, r.line)
+				}
+				master.WriteString(r.line + "\n")
 				buf.Reset()
 				if st.fatal != "" {
 					result = "fatal"
