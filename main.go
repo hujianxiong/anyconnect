@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -34,7 +35,8 @@ var vpnCandidates = []string{
 	"/opt/cisco/anyconnect/bin/vpn",
 }
 
-const connectTimeout = 90 * time.Second
+// defaultConnectTimeout is used when a profile does not set `timeout`.
+const defaultConnectTimeout = 90 * time.Second
 
 // --- small output helpers ----------------------------------------------------
 
@@ -118,6 +120,7 @@ func warnIfWorldReadable(path string) {
 type config struct {
 	order    []string
 	sections map[string]map[string]string
+	warnings []string
 }
 
 func parseINI(r io.Reader) (*config, error) {
@@ -143,7 +146,15 @@ func parseINI(r io.Reader) (*config, error) {
 			continue
 		}
 		eq := strings.IndexByte(s, '=')
-		if eq < 0 || cur == "" {
+		if eq < 0 {
+			// Silently skipping these hides config typos.
+			cfg.warnings = append(cfg.warnings, fmt.Sprintf(
+				"line %d has no '=' and was ignored: %q", line, s))
+			continue
+		}
+		if cur == "" {
+			cfg.warnings = append(cfg.warnings, fmt.Sprintf(
+				"line %d is outside any [profile] section and was ignored: %q", line, s))
 			continue
 		}
 		key := strings.ToLower(strings.TrimSpace(s[:eq]))
@@ -162,6 +173,9 @@ func loadConfig(path string) *config {
 	if err != nil {
 		die(1, "in %s: %v", path, err)
 	}
+	for _, w := range cfg.warnings {
+		info("warning: in %s: %s", path, w)
+	}
 	return cfg
 }
 
@@ -170,14 +184,79 @@ func loadConfig(path string) *config {
 type profile struct {
 	name, url, group, username, password, secret string
 	tlsTrusted, secondPassword                   bool
+	timeout                                      time.Duration
 }
 
-func asBool(s string) bool {
+// parseBool is strict: an unrecognised value is an error rather than a silent
+// false. `tls` selects whether an untrusted certificate is accepted, so a typo
+// there must not quietly turn certificate checking off.
+func parseBool(key, s string) (bool, error) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "1", "true", "yes", "on":
-		return true
+		return true, nil
+	case "0", "false", "no", "off":
+		return false, nil
 	}
-	return false
+	return false, fmt.Errorf("%s = %q is not a boolean (use true or false)", key, s)
+}
+
+// newProfile validates one INI section. It returns errors rather than exiting
+// so the rules can be tested.
+func newProfile(name string, sec map[string]string) (*profile, error) {
+	p := &profile{
+		name:     name,
+		url:      sec["url"],
+		group:    sec["group"],
+		username: sec["username"],
+		password: sec["password"],
+		secret:   sec["secret"],
+		timeout:  defaultConnectTimeout,
+	}
+	if p.url == "" {
+		return nil, fmt.Errorf("profile [%s] has no url", name)
+	}
+	if p.username == "" {
+		return nil, fmt.Errorf("profile [%s] has no username", name)
+	}
+
+	raw, ok := sec["tls"]
+	if !ok {
+		return nil, fmt.Errorf("profile [%s] has no tls setting — add `tls = true` "+
+			"if the server certificate is valid, or `tls = false` to auto-accept "+
+			"an untrusted certificate", name)
+	}
+	v, err := parseBool("tls", raw)
+	if err != nil {
+		return nil, fmt.Errorf("profile [%s]: %v", name, err)
+	}
+	p.tlsTrusted = v
+
+	// secondpassword selects a prompt flow rather than a security posture, so
+	// its absence is a plain default. An unparseable value is still an error.
+	if raw, ok := sec["secondpassword"]; ok {
+		v, err := parseBool("secondpassword", raw)
+		if err != nil {
+			return nil, fmt.Errorf("profile [%s]: %v", name, err)
+		}
+		p.secondPassword = v
+	}
+
+	if raw, ok := sec["timeout"]; ok {
+		n, err := strconv.Atoi(strings.TrimSpace(raw))
+		if err != nil || n <= 0 {
+			return nil, fmt.Errorf("profile [%s]: timeout = %q must be a positive "+
+				"number of seconds", name, raw)
+		}
+		p.timeout = time.Duration(n) * time.Second
+	}
+
+	if p.secret != "" {
+		if _, err := decodeBase32(p.secret); err != nil {
+			return nil, fmt.Errorf("profile [%s] has an invalid base32 secret: %v",
+				name, err)
+		}
+	}
+	return p, nil
 }
 
 func getProfile(cfg *config, name string) *profile {
@@ -185,26 +264,9 @@ func getProfile(cfg *config, name string) *profile {
 	if !ok {
 		die(1, "no profile [%s]. Available: %s", name, strings.Join(cfg.order, ", "))
 	}
-	p := &profile{
-		name:           name,
-		url:            sec["url"],
-		group:          sec["group"],
-		username:       sec["username"],
-		password:       sec["password"],
-		secret:         sec["secret"],
-		tlsTrusted:     asBool(sec["tls"]),
-		secondPassword: asBool(sec["secondpassword"]),
-	}
-	if p.url == "" {
-		die(1, "profile [%s] has no url", name)
-	}
-	if p.username == "" {
-		die(1, "profile [%s] has no username", name)
-	}
-	if p.secret != "" {
-		if _, err := decodeBase32(p.secret); err != nil {
-			die(1, "profile [%s] has an invalid base32 secret: %v", name, err)
-		}
+	p, err := newProfile(name, sec)
+	if err != nil {
+		die(1, "%v", err)
 	}
 	return p
 }
@@ -422,7 +484,7 @@ func connect(vpn string, p *profile, verbose bool) int {
 	var buf strings.Builder
 	st := &pstate{}
 	result := ""
-	overall := time.NewTimer(connectTimeout)
+	overall := time.NewTimer(p.timeout)
 	defer overall.Stop()
 
 loop:
@@ -477,7 +539,7 @@ loop:
 	case "failed":
 		die(2, "connection failed (check credentials / OTP / server).")
 	case "timeout":
-		die(3, "timed out after %s. Re-run with -v to see the prompts.", connectTimeout)
+		die(3, "timed out after %s. Re-run with -v to see the prompts.", p.timeout)
 	}
 	// Child exited with no explicit marker — confirm via `vpn state`.
 	info("session ended; verifying state…")
