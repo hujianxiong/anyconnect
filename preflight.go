@@ -50,6 +50,7 @@ func realEnv(vpn string) env {
 // exiting so its branches can be tested.
 func preflight(p *profile, e env, force bool) (bool, error) {
 	cur := e.state()
+	guiHandled := false
 	if cur.connected {
 		if sameHost(p.url, cur) {
 			info("already connected to %s.", cur.describe())
@@ -61,6 +62,7 @@ func preflight(p *profile, e env, force bool) (bool, error) {
 			// `vpn disconnect` may itself be blocked by the GUI holding the
 			// client API. Ending the GUI and retrying once is the recovery.
 			if procs := e.guis(); len(procs) > 0 && killGUI(procs, e, force) {
+				guiHandled = true
 				err = e.disconnect()
 			}
 		}
@@ -70,13 +72,18 @@ func preflight(p *profile, e env, force bool) (bool, error) {
 		}
 	}
 
-	if procs := e.guis(); len(procs) > 0 {
-		if !killGUI(procs, e, force) {
-			// Whether 5.x really enforces exclusion is unverified. If it does
-			// not, refusing to try would be wrong; a real conflict is caught
-			// by guiConflictRE with a clear message instead.
-			info("continuing anyway — the connect may fail while the GUI holds " +
-				"the client API")
+	// Skipped when the recovery path above already closed it: killProc does not
+	// confirm death after SIGKILL, so `ps` may still list a dying process and we
+	// would prompt and kill a second time.
+	if !guiHandled {
+		if procs := e.guis(); len(procs) > 0 {
+			if !killGUI(procs, e, force) {
+				// Whether 5.x really enforces exclusion is unverified. If it
+				// does not, refusing to try would be wrong; a real conflict is
+				// caught by guiConflictRE with a clear message instead.
+				info("continuing anyway — the connect may fail while the GUI holds " +
+					"the client API")
+			}
 		}
 	}
 	return false, nil

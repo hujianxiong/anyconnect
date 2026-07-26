@@ -13,6 +13,7 @@ type fakeEnv struct {
 	disconnects   int
 	disconnectErr []error // consumed one per disconnect() call; nil-padded
 	procs         []proc
+	guisCalls     int
 	killed        []int
 	killErr       error
 	confirmReply  bool
@@ -39,25 +40,8 @@ func (f *fakeEnv) env() env {
 			return err
 		},
 		guis: func() []proc {
-			// Mirror a real `ps` listing: a pid that killProc has already
-			// ended no longer shows up. Without this, preflight's second,
-			// unconditional guis() check (after a disconnect-retry that
-			// killed the GUI) would see the same fake proc again and kill it
-			// a second time — a fake-fidelity gap, not a preflight bug.
-			if len(f.killed) == 0 {
-				return f.procs
-			}
-			dead := make(map[int]bool, len(f.killed))
-			for _, pid := range f.killed {
-				dead[pid] = true
-			}
-			var alive []proc
-			for _, p := range f.procs {
-				if !dead[p.pid] {
-					alive = append(alive, p)
-				}
-			}
-			return alive
+			f.guisCalls++
+			return f.procs
 		},
 		kill: func(pid int) error {
 			if f.killErr != nil {
@@ -91,6 +75,10 @@ func TestPreflightAlreadyOnTargetSkips(t *testing.T) {
 	if f.disconnects != 0 {
 		t.Errorf("disconnect called %d times, want 0 — it must not drop a good tunnel",
 			f.disconnects)
+	}
+	if f.guisCalls != 0 {
+		t.Errorf("guis() called %d times, want 0 — the GUI must not even be "+
+			"enumerated when already on the target", f.guisCalls)
 	}
 }
 
@@ -144,8 +132,14 @@ func TestPreflightDisconnectFailureEndsGUIAndRetries(t *testing.T) {
 		t.Errorf("disconnect called %d times, want 2 (initial failure then retry)",
 			f.disconnects)
 	}
+	if f.confirmCalls != 1 {
+		t.Errorf("confirm called %d times, want 1 — the GUI must not be "+
+			"prompted for a second time once the recovery path already closed it",
+			f.confirmCalls)
+	}
 	if len(f.killed) != 1 || f.killed[0] != 601 {
-		t.Errorf("killed = %v, want [601]", f.killed)
+		t.Errorf("killed = %v, want [601] — the GUI must not be killed twice",
+			f.killed)
 	}
 }
 
