@@ -13,6 +13,7 @@ import (
 	_ "embed"
 	"encoding/base32"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -479,13 +480,31 @@ func scrub(text string, secrets []string) string {
 
 // --- connection driver -------------------------------------------------------
 
-func connect(vpn string, p *profile, verbose bool) int {
+// waitOrKill reaps the child, killing it if it does not exit within grace.
+// Without this, a child still sitting at a prompt (the timeout path) makes
+// cmd.Wait() block forever and the timeout is never reported. Killing the
+// `vpn` CLI does not drop an established tunnel — the tunnel belongs to the
+// root vpnagentd daemon — so this is safe on the success path too.
+func waitOrKill(cmd *exec.Cmd, grace time.Duration) {
+	done := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(grace):
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		<-done
+	}
+}
+
+func connect(vpn string, p *profile, verbose bool) error {
 	secrets := []string{p.password, p.secret}
 	info("connecting profile [%s] -> %s", p.name, p.url)
 
 	master, cmd, err := startPTY(vpn, "connect", p.url)
 	if err != nil {
-		die(1, "could not start vpn: %v", err)
+		return failf(1, "could not start vpn: %v", err)
 	}
 	defer master.Close()
 
@@ -530,8 +549,12 @@ loop:
 				fmt.Print(scrub(text, secrets))
 			}
 			buf.WriteString(text)
+			if guiConflictRE.MatchString(buf.String()) {
+				result = "conflict"
+				break loop
+			}
 			if successRE.MatchString(buf.String()) {
-				result = "connected"
+				result = "claimed"
 				break loop
 			}
 			if failureRE.MatchString(buf.String()) {
@@ -562,27 +585,41 @@ loop:
 		}
 	}
 
-	_ = cmd.Wait()
+	waitOrKill(cmd, 3*time.Second)
 
 	switch result {
-	case "connected":
-		info("connected.")
-		return 0
-	case "fatal":
-		die(2, "%s", st.fatal)
+	case "conflict":
+		return failf(4, "the Cisco GUI client is holding the client API, so the "+
+			"CLI cannot connect. Close it, or re-run with -y to let anyconnect "+
+			"close it automatically.")
 	case "failed":
-		die(2, "connection failed (check credentials / OTP / server).")
+		return failf(2, "connection failed (check credentials / OTP / server).")
+	case "fatal":
+		return failf(2, "%s", st.fatal)
 	case "timeout":
-		die(3, "timed out after %s. Re-run with -v to see the prompts.", p.timeout)
+		return failf(3, "timed out after %s. Re-run with -v to see the prompts.",
+			p.timeout)
 	}
-	// Child exited with no explicit marker — confirm via `vpn state`.
-	info("session ended; verifying state…")
-	if isConnected(vpn) {
-		info("connected.")
-		return 0
+
+	// "claimed" (a success marker in the output) and "" (the child exited with
+	// no marker) are both unverified. The client prints its *existing* state in
+	// its startup banner, so a success marker is not by itself evidence that
+	// this attempt did anything. Confirm against the server we are actually on.
+	cur := queryState(vpn)
+	switch {
+	case cur.connected && sameHost(p.url, cur):
+		info("connected to %s.", cur.describe())
+		return nil
+	case cur.connected && !cur.hostKnown():
+		info("connected, but this client version did not report the server "+
+			"name, so it could not be confirmed as %s.", p.url)
+		return nil
+	case cur.connected:
+		return failf(2, "connected to %s, not the requested %s",
+			cur.describe(), p.url)
+	default:
+		return failf(2, "session ended but not connected (run `anyconnect status`).")
 	}
-	die(2, "not connected after session ended (run `anyconnect status`).")
-	return 2
 }
 
 func run(vpn string, args ...string) (int, string) {
@@ -595,18 +632,28 @@ func run(vpn string, args ...string) (int, string) {
 	return code, string(out)
 }
 
-func isConnected(vpn string) bool {
-	_, out := run(vpn, "state")
-	return regexp.MustCompile(`(?i)state:\s*connected`).MatchString(out)
-}
-
 // --- subcommands -------------------------------------------------------------
 
-func cmdConnect(profileName string, verbose bool) int {
+func cmdConnect(profileName string, verbose, force bool) int {
 	vpn := findVPN()
 	path := findConfig(true)
 	warnIfWorldReadable(path)
-	return connect(vpn, getProfile(loadConfig(path), profileName), verbose)
+	p := getProfile(loadConfig(path), profileName)
+
+	skip, err := preflight(p, realEnv(vpn), force)
+	if err == nil && !skip {
+		err = connect(vpn, p, verbose)
+	}
+	if err == nil {
+		return 0
+	}
+	var ee *exitErr
+	if errors.As(err, &ee) {
+		fmt.Fprintf(os.Stderr, "[anyconnect] error: %s\n", ee.msg)
+		return ee.code
+	}
+	fmt.Fprintf(os.Stderr, "[anyconnect] error: %v\n", err)
+	return 1
 }
 
 func cmdSimple(args ...string) int {
@@ -655,12 +702,17 @@ const usage = `anyconnect — auto-connect Cisco Secure Client VPN from a profil
 
 usage:
   anyconnect <profile>        connect (shorthand for: connect <profile>)
-  anyconnect connect <profile> [-v]
+  anyconnect connect <profile> [-v] [-y]
+      -v  echo the password-masked dialogue
+      -y  do not ask before closing a running GUI client
   anyconnect disconnect       drop the active VPN
   anyconnect status           show VPN state
   anyconnect list             list profiles
   anyconnect otp <profile>    print the current one-time passcode
   anyconnect init             create the config from the template
+
+exit codes: 0 ok  1 config/usage  2 auth or verification  3 timeout
+            4 the GUI client is holding the client API
 `
 
 func main() {
@@ -685,12 +737,14 @@ func main() {
 	case "-h", "--help":
 		fmt.Print(usage)
 	case "connect":
-		verbose := false
+		verbose, force := false, false
 		var name string
 		for _, a := range rest {
 			switch a {
 			case "-v", "--verbose":
 				verbose = true
+			case "-y", "--yes", "--force":
+				force = true
 			default:
 				name = a
 			}
@@ -698,7 +752,7 @@ func main() {
 		if name == "" {
 			die(1, "connect needs a profile name")
 		}
-		os.Exit(cmdConnect(name, verbose))
+		os.Exit(cmdConnect(name, verbose, force))
 	case "disconnect", "down":
 		os.Exit(cmdSimple("disconnect"))
 	case "status", "state":
