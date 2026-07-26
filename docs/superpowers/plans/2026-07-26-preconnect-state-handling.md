@@ -525,6 +525,8 @@ package main
 // matched directory, so they cannot be selected however the list evolves.
 
 import (
+	"errors"
+	"fmt"
 	"os/exec"
 	"path"
 	"strconv"
@@ -577,7 +579,11 @@ func parseGUIProcs(psOut string) []proc {
 			continue
 		}
 		pid, err := strconv.Atoi(line[:i])
-		if err != nil {
+		// A non-positive pid must never reach syscall.Kill: kill(-1, sig)
+		// signals every process the caller may signal, and kill(0, sig)
+		// signals our own process group. Real ps never emits one, but this
+		// parses external input that feeds a kill syscall.
+		if err != nil || pid <= 0 {
 			continue
 		}
 		exe := strings.TrimSpace(line[i:])
@@ -602,13 +608,22 @@ func guiProcesses() []proc {
 // than pkill so there is no pattern matching that could select the wrong
 // process. The GUI runs as the logged-in user, so no privileges are needed.
 func killProc(pid int) error {
+	// Guarded independently of parseGUIProcs: a future caller may not come
+	// through the parser, and the consequence of a negative pid is signalling
+	// every process the caller owns.
+	if pid <= 0 {
+		return fmt.Errorf("refusing to signal pid %d", pid)
+	}
 	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
 		return err
 	}
 	for i := 0; i < 30; i++ { // up to ~3s
 		time.Sleep(100 * time.Millisecond)
-		if err := syscall.Kill(pid, 0); err != nil {
-			return nil // it is gone
+		// Only ESRCH means the process is gone. EPERM means it is still
+		// there but not ours to signal — treating that as success would
+		// skip the SIGKILL below and report a kill that never happened.
+		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+			return nil
 		}
 	}
 	return syscall.Kill(pid, syscall.SIGKILL)
