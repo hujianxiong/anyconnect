@@ -33,9 +33,10 @@ mkdir -p "$PAYLOAD/usr/local/bin" "$PAYLOAD/usr/local/share/anyconnect" \
          "$SCRIPTS" "$RES"
 
 echo ">> compiling universal binary (arm64 + x86_64)"
-CGO_ENABLED=0 GOARCH=arm64 go build -trimpath -ldflags "-s -w" \
+LDFLAGS="-s -w -X main.version=$VERSION"
+CGO_ENABLED=0 GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" \
   -o "$BUILD/anyconnect.arm64" .
-CGO_ENABLED=0 GOARCH=amd64 go build -trimpath -ldflags "-s -w" \
+CGO_ENABLED=0 GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS" \
   -o "$BUILD/anyconnect.amd64" .
 lipo -create -output "$PAYLOAD/usr/local/bin/anyconnect" \
   "$BUILD/anyconnect.arm64" "$BUILD/anyconnect.amd64"

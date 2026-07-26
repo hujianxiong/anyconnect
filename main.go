@@ -31,6 +31,9 @@ import (
 //go:embed config.example.ini
 var exampleConfig string
 
+// version is overwritten at build time via -ldflags "-X main.version=...".
+var version = "dev"
+
 var vpnCandidates = []string{
 	"/opt/cisco/secureclient/bin/vpn",
 	"/opt/cisco/anyconnect/bin/vpn",
@@ -727,7 +730,7 @@ func main() {
 	known := map[string]bool{
 		"connect": true, "disconnect": true, "down": true, "status": true,
 		"state": true, "list": true, "otp": true, "init": true,
-		"-h": true, "--help": true,
+		"-h": true, "--help": true, "--version": true, "-V": true,
 	}
 	if !known[cmd] { // bare `anyconnect <profile>`
 		cmd, rest = "connect", args
@@ -736,6 +739,8 @@ func main() {
 	switch cmd {
 	case "-h", "--help":
 		fmt.Print(usage)
+	case "--version", "-V":
+		fmt.Println(version)
 	case "connect":
 		verbose, force := false, false
 		var name string
