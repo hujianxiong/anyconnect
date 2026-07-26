@@ -1,0 +1,155 @@
+package main
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+// fakeVPN prepares the fake client and its state file, and returns the path to
+// pass as the `vpn` binary.
+func fakeVPN(t *testing.T, scenario, initialState string) string {
+	t.Helper()
+	if runtime.GOOS != "darwin" {
+		t.Skip("startPTY is implemented for darwin only")
+	}
+	script, err := filepath.Abs("testdata/fakevpn.sh")
+	if err != nil {
+		t.Fatalf("resolving the fake client: %v", err)
+	}
+	if fi, err := os.Stat(script); err != nil || fi.Mode()&0o111 == 0 {
+		t.Fatalf("%s must exist and be executable (err=%v)", script, err)
+	}
+	stateFile := filepath.Join(t.TempDir(), "state")
+	if err := os.WriteFile(stateFile, []byte(initialState+"\n"), 0o600); err != nil {
+		t.Fatalf("writing the fake state file: %v", err)
+	}
+	t.Setenv("FAKEVPN_STATE", stateFile)
+	t.Setenv("FAKEVPN_SCENARIO", scenario)
+	return script
+}
+
+func testProfile(t *testing.T, url string, timeout time.Duration) *profile {
+	t.Helper()
+	p, err := newProfile("t", map[string]string{
+		"url": url, "username": "alice", "password": "pw", "tls": "true",
+	})
+	if err != nil {
+		t.Fatalf("newProfile: %v", err)
+	}
+	p.timeout = timeout
+	return p
+}
+
+func wantExitCode(t *testing.T, err error, code int) *exitErr {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("err = nil, want exit code %d", code)
+	}
+	var ee *exitErr
+	if !errors.As(err, &ee) {
+		t.Fatalf("err = %v (%T), want an *exitErr", err, err)
+	}
+	if ee.code != code {
+		t.Fatalf("exit code = %d (%s), want %d", ee.code, ee.msg, code)
+	}
+	return ee
+}
+
+func TestConnectSucceedsFromDisconnected(t *testing.T) {
+	vpn := fakeVPN(t, "simple", "Disconnected")
+	p := testProfile(t, "vpn.example.com", 20*time.Second)
+	if err := connect(vpn, p, false); err != nil {
+		t.Fatalf("connect = %v, want nil", err)
+	}
+	if st := queryState(vpn); !st.connected || st.host != "vpn.example.com" {
+		t.Errorf("post-connect state = %+v, want connected to vpn.example.com", st)
+	}
+}
+
+// The regression. The client's startup banner reports the *existing* tunnel, so
+// a run that never authenticated anything used to be reported as success.
+func TestConnectDoesNotTrustAConnectedBanner(t *testing.T) {
+	vpn := fakeVPN(t, "stale-banner", "Connected:old.example.com")
+	p := testProfile(t, "new.example.com", 20*time.Second)
+	ee := wantExitCode(t, connect(vpn, p, false), 2)
+	if !strings.Contains(ee.msg, "old.example.com") ||
+		!strings.Contains(ee.msg, "new.example.com") {
+		t.Errorf("message = %q, want it to name both the actual and requested hosts",
+			ee.msg)
+	}
+}
+
+func TestConnectReportsAGUIConflictAsExit4(t *testing.T) {
+	vpn := fakeVPN(t, "conflict", "Disconnected")
+	p := testProfile(t, "vpn.example.com", 20*time.Second)
+	wantExitCode(t, connect(vpn, p, false), 4)
+}
+
+func TestConnectReportsRejectedCredentialsAsExit2(t *testing.T) {
+	vpn := fakeVPN(t, "wrongpw", "Disconnected")
+	p := testProfile(t, "vpn.example.com", 20*time.Second)
+	wantExitCode(t, connect(vpn, p, false), 2)
+}
+
+// Guards the hang: the child sits at a prompt forever, so before waitOrKill
+// this test would never finish.
+func TestConnectTimesOutAndReturns(t *testing.T) {
+	vpn := fakeVPN(t, "hang", "Disconnected")
+	p := testProfile(t, "vpn.example.com", 2*time.Second)
+	done := make(chan error, 1)
+	go func() { done <- connect(vpn, p, false) }()
+	select {
+	case err := <-done:
+		wantExitCode(t, err, 3)
+	case <-time.After(30 * time.Second):
+		t.Fatal("connect never returned: the timeout path is still hanging")
+	}
+}
+
+// preflight + connect together: connected to one server, asked for another.
+func TestSwitchingProfilesDisconnectsThenConnects(t *testing.T) {
+	vpn := fakeVPN(t, "simple", "Connected:old.example.com")
+	p := testProfile(t, "new.example.com", 20*time.Second)
+
+	e := realEnv(vpn)
+	e.guis = func() []proc { return nil } // ignore any real GUI on the dev machine
+
+	skip, err := preflight(p, e, true)
+	if err != nil {
+		t.Fatalf("preflight = %v, want nil", err)
+	}
+	if skip {
+		t.Fatal("skip = true, want false when connected to a different server")
+	}
+	if err := connect(vpn, p, false); err != nil {
+		t.Fatalf("connect = %v, want nil", err)
+	}
+	if st := queryState(vpn); !st.connected || st.host != "new.example.com" {
+		t.Errorf("post-switch state = %+v, want connected to new.example.com", st)
+	}
+}
+
+// Asking for the profile we are already on must not disturb the tunnel.
+func TestConnectingToTheCurrentProfileIsIdempotent(t *testing.T) {
+	vpn := fakeVPN(t, "simple", "Connected:vpn.example.com")
+	p := testProfile(t, "vpn.example.com", 20*time.Second)
+
+	e := realEnv(vpn)
+	e.guis = func() []proc { return nil }
+
+	skip, err := preflight(p, e, true)
+	if err != nil {
+		t.Fatalf("preflight = %v, want nil", err)
+	}
+	if !skip {
+		t.Fatal("skip = false, want true when already on the requested server")
+	}
+	if st := queryState(vpn); !st.connected || st.host != "vpn.example.com" {
+		t.Errorf("state = %+v, want the tunnel left untouched", st)
+	}
+}
