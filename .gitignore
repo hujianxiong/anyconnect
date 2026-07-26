@@ -1,0 +1,10 @@
+# build artifacts
+/build/
+*.pkg
+
+# macOS
+.DS_Store
+
+# the seeded user config — never commit real credentials
+.anyconnectconfig.ini
+config.ini

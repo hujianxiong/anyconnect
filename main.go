@@ -1,0 +1,620 @@
+// Command anyconnect drives the Cisco Secure Client `vpn` CLI non-interactively:
+// it reads a profile from an INI config and auto-answers the interactive prompts
+// (group / username / password / one-time passcode / certificate trust) so that
+// connecting to a VPN becomes a single command, e.g. `anyconnect bdf`.
+//
+// Pure Go standard library — the produced binary has zero runtime dependencies.
+package main
+
+import (
+	"bufio"
+	"crypto/hmac"
+	"crypto/sha1"
+	_ "embed"
+	"encoding/base32"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// exampleConfig is the template baked into the binary, so the config can always
+// be generated regardless of where the binary runs from (no external file).
+//
+//go:embed config.example.ini
+var exampleConfig string
+
+var vpnCandidates = []string{
+	"/opt/cisco/secureclient/bin/vpn",
+	"/opt/cisco/anyconnect/bin/vpn",
+}
+
+const connectTimeout = 90 * time.Second
+
+// --- small output helpers ----------------------------------------------------
+
+func info(format string, a ...any) {
+	fmt.Fprintf(os.Stderr, "[anyconnect] "+format+"\n", a...)
+}
+
+func die(code int, format string, a ...any) {
+	fmt.Fprintf(os.Stderr, "[anyconnect] error: "+format+"\n", a...)
+	os.Exit(code)
+}
+
+// --- paths -------------------------------------------------------------------
+
+func defaultConfig() string {
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".anyconnectconfig.ini")
+}
+
+func configCandidates() []string {
+	var c []string
+	if env := os.Getenv("ANYCONNECT_CONFIG"); env != "" {
+		c = append(c, env)
+	}
+	c = append(c, defaultConfig())
+	if wd, err := os.Getwd(); err == nil {
+		c = append(c, filepath.Join(wd, "config.ini"))
+	}
+	return c
+}
+
+func findVPN() string {
+	for _, p := range vpnCandidates {
+		if fi, err := os.Stat(p); err == nil && fi.Mode()&0o111 != 0 {
+			return p
+		}
+	}
+	die(1, "Cisco Secure Client `vpn` not found in:\n  %s",
+		strings.Join(vpnCandidates, "\n  "))
+	return ""
+}
+
+// seedConfig writes the embedded template to ~/.anyconnectconfig.ini (0600).
+func seedConfig() (string, bool) {
+	dest := defaultConfig()
+	if err := os.WriteFile(dest, []byte(exampleConfig), 0o600); err != nil {
+		die(1, "could not write %s: %v", dest, err)
+	}
+	return dest, true
+}
+
+func findConfig(create bool) string {
+	for _, p := range configCandidates() {
+		if p == "" {
+			continue
+		}
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	if create {
+		if dest, ok := seedConfig(); ok {
+			info("created a starter config at %s", dest)
+			info("edit it with your real passwords/secrets, then re-run.")
+			os.Exit(0)
+		}
+	}
+	die(1, "no config found. Create %s (see config.example.ini).", defaultConfig())
+	return ""
+}
+
+func warnIfWorldReadable(path string) {
+	if fi, err := os.Stat(path); err == nil && fi.Mode().Perm()&0o077 != 0 {
+		info("warning: %s is %o (contains plaintext passwords). Run: chmod 600 %s",
+			path, fi.Mode().Perm(), path)
+	}
+}
+
+// --- INI config (hand-rolled; no third-party parser) -------------------------
+
+type config struct {
+	order    []string
+	sections map[string]map[string]string
+}
+
+func parseINI(r io.Reader) (*config, error) {
+	cfg := &config{sections: map[string]map[string]string{}}
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	cur := ""
+	for line := 1; sc.Scan(); line++ {
+		s := strings.TrimSpace(sc.Text())
+		if s == "" || strings.HasPrefix(s, "#") || strings.HasPrefix(s, ";") {
+			continue
+		}
+		if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
+			name := strings.TrimSpace(s[1 : len(s)-1])
+			if _, dup := cfg.sections[name]; dup {
+				return nil, fmt.Errorf(
+					"duplicate profile [%s] (line %d) — section names must be unique",
+					name, line)
+			}
+			cfg.sections[name] = map[string]string{}
+			cfg.order = append(cfg.order, name)
+			cur = name
+			continue
+		}
+		eq := strings.IndexByte(s, '=')
+		if eq < 0 || cur == "" {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(s[:eq]))
+		cfg.sections[cur][key] = strings.TrimSpace(s[eq+1:])
+	}
+	return cfg, sc.Err()
+}
+
+func loadConfig(path string) *config {
+	f, err := os.Open(path)
+	if err != nil {
+		die(1, "could not open %s: %v", path, err)
+	}
+	defer f.Close()
+	cfg, err := parseINI(f)
+	if err != nil {
+		die(1, "in %s: %v", path, err)
+	}
+	return cfg
+}
+
+// --- profile -----------------------------------------------------------------
+
+type profile struct {
+	name, url, group, username, password, secret string
+	tlsTrusted, secondPassword                   bool
+}
+
+func asBool(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
+func getProfile(cfg *config, name string) *profile {
+	sec, ok := cfg.sections[name]
+	if !ok {
+		die(1, "no profile [%s]. Available: %s", name, strings.Join(cfg.order, ", "))
+	}
+	p := &profile{
+		name:           name,
+		url:            sec["url"],
+		group:          sec["group"],
+		username:       sec["username"],
+		password:       sec["password"],
+		secret:         sec["secret"],
+		tlsTrusted:     asBool(sec["tls"]),
+		secondPassword: asBool(sec["secondpassword"]),
+	}
+	if p.url == "" {
+		die(1, "profile [%s] has no url", name)
+	}
+	if p.username == "" {
+		die(1, "profile [%s] has no username", name)
+	}
+	if p.secret != "" {
+		if _, err := decodeBase32(p.secret); err != nil {
+			die(1, "profile [%s] has an invalid base32 secret: %v", name, err)
+		}
+	}
+	return p
+}
+
+// --- TOTP (RFC 6238) ---------------------------------------------------------
+
+var nowFunc = time.Now // overridable in tests
+
+func decodeBase32(secret string) ([]byte, error) {
+	s := strings.ToUpper(strings.ReplaceAll(secret, " ", ""))
+	if m := len(s) % 8; m != 0 {
+		s += strings.Repeat("=", 8-m)
+	}
+	return base32.StdEncoding.DecodeString(s)
+}
+
+func totp(secret string) string {
+	key, err := decodeBase32(secret)
+	if err != nil {
+		return ""
+	}
+	var counter [8]byte
+	binary.BigEndian.PutUint64(counter[:], uint64(nowFunc().Unix())/30)
+	mac := hmac.New(sha1.New, key)
+	mac.Write(counter[:])
+	sum := mac.Sum(nil)
+	off := sum[len(sum)-1] & 0x0f
+	code := (binary.BigEndian.Uint32(sum[off:off+4]) & 0x7fffffff) % 1_000_000
+	return fmt.Sprintf("%06d", code)
+}
+
+// --- prompt-matching state machine -------------------------------------------
+
+var (
+	certRE = regexp.MustCompile(`(?i)(untrusted|certificate (is )?(from an )?untrusted|` +
+		`connect anyway|trust this (vpn )?server|security (warning|risk)|self[- ]signed)`)
+	otpRE = regexp.MustCompile(`(?i)(second(ary)? password|\banswer\b|challenge|passcode|` +
+		`one[- ]?time|\botp\b|token|verification code|security code)`)
+	groupRE          = regexp.MustCompile(`(?i)\bgroup\b`)
+	userRE           = regexp.MustCompile(`(?i)\buser(name)?\b`)
+	bracketDefaultRE = regexp.MustCompile(`\[[^\]]*\]\s*$`)
+	successRE        = regexp.MustCompile(`(?i)(state:\s*connected|>>\s*notice:\s*connected|` +
+		`connected to |vpn connection established|connection established|已连接)`)
+	failureRE = regexp.MustCompile(`(?i)(login (failed|denied)|authentication failed|` +
+		`connection attempt has failed|access denied|the vpn connection failed)`)
+)
+
+type pstate struct {
+	groupSent, userSent, otpSent bool
+	pwCount                      int
+	fatal                        string
+}
+
+func lastLine(buf string) string {
+	if i := strings.LastIndexByte(buf, '\n'); i >= 0 {
+		return buf[i+1:]
+	}
+	return buf
+}
+
+func promptReady(line string) bool {
+	s := strings.TrimRight(line, " \t\r")
+	if s == "" {
+		return false
+	}
+	if strings.HasSuffix(s, ":") || strings.HasSuffix(s, "?") || strings.HasSuffix(s, ">") {
+		return true
+	}
+	if strings.Contains(strings.ToLower(s), "[y/n]") {
+		return true
+	}
+	return bracketDefaultRE.MatchString(s) // "Username: [default]"
+}
+
+// groupAnswer picks the reply to a Group: prompt — the menu index when the
+// configured group appears in a numbered list, else the group name, else "".
+func groupAnswer(buf string, p *profile) string {
+	if p.group == "" {
+		return ""
+	}
+	re := regexp.MustCompile(`(?i)(\d+)\s*[).]\s*` + regexp.QuoteMeta(p.group) + `\b`)
+	if m := re.FindStringSubmatch(buf); m != nil {
+		return m[1]
+	}
+	return p.group
+}
+
+// decide returns (line, label, ok): the line to send in reply to the trailing
+// prompt. Driven by what the server asks (not a fixed order); cert/group/OTP are
+// matched before the generic username/password so a specific prompt wins. It
+// may set st.fatal. Matches only the last line and tolerates `[default]`.
+func decide(buf string, p *profile, st *pstate) (string, string, bool) {
+	line := lastLine(buf)
+	if !promptReady(line) {
+		return "", "", false
+	}
+	low := strings.ToLower(line)
+
+	// 1. Untrusted server certificate. tls=false means we expect a self-signed
+	//    cert and accept the warning; tls=true means the cert should be valid,
+	//    so an untrusted prompt is anomalous and we decline.
+	if certRE.MatchString(buf) {
+		if !p.tlsTrusted {
+			return "y", "accept untrusted certificate (tls=false)", true
+		}
+		st.fatal = "got an untrusted-certificate prompt but tls=true (cert " +
+			"should be valid); declined. Set tls=false if you trust this server."
+		return "n", "decline unexpected untrusted certificate", true
+	}
+
+	// 2. Tunnel group (numbered menu -> index, else name, else default).
+	if groupRE.MatchString(low) && !st.groupSent {
+		st.groupSent = true
+		ans := groupAnswer(buf, p)
+		label := "group=default"
+		if ans != "" {
+			label = "group=" + ans
+		}
+		return ans, label, true
+	}
+
+	// 3. Explicit one-time passcode / second password / challenge prompt.
+	if otpRE.MatchString(low) {
+		if p.secret == "" {
+			return "", "otp (none configured)", true
+		}
+		if st.otpSent {
+			st.fatal = "OTP was rejected (the server asked for it again)"
+			return "", "otp rejected", true
+		}
+		st.otpSent = true
+		return totp(p.secret), "one-time passcode", true
+	}
+
+	// 4. Username.
+	if userRE.MatchString(low) && !st.userSent {
+		st.userSent = true
+		return p.username, "username", true
+	}
+
+	// 5. Password prompt.
+	if strings.Contains(low, "password") {
+		st.pwCount++
+		if st.pwCount == 1 {
+			// First password prompt. When the profile has a secret but is NOT
+			// marked secondpassword, the server validates password+OTP in this
+			// single field (e.g. ocserv "wrong otp pin" setups), so append the
+			// code. Otherwise send just the login password.
+			if p.secret != "" && !p.secondPassword {
+				st.otpSent = true
+				return p.password + totp(p.secret), "password + one-time passcode", true
+			}
+			return p.password, "password", true
+		}
+		// A later password prompt: only the secondpassword flow expects the OTP
+		// at a separate prompt; otherwise the server rejected what we sent.
+		if p.secret != "" && p.secondPassword && !st.otpSent {
+			st.otpSent = true
+			return totp(p.secret), "one-time passcode (2nd password prompt)", true
+		}
+		st.fatal = "server re-prompted for a password — credentials or OTP rejected"
+		return "", "credentials rejected", true
+	}
+
+	// 6. Generic yes/no continue.
+	if strings.Contains(low, "[y/n]") ||
+		strings.HasSuffix(strings.TrimRight(low, " \t\r"), "?") {
+		return "y", "accept prompt", true
+	}
+	return "", "", false
+}
+
+func scrub(text string, secrets []string) string {
+	for _, s := range secrets {
+		if s != "" {
+			text = strings.ReplaceAll(text, s, "********")
+		}
+	}
+	return text
+}
+
+// --- connection driver -------------------------------------------------------
+
+func connect(vpn string, p *profile, verbose bool) int {
+	secrets := []string{p.password, p.secret}
+	info("connecting profile [%s] -> %s", p.name, p.url)
+
+	master, cmd, err := startPTY(vpn, "connect", p.url)
+	if err != nil {
+		die(1, "could not start vpn: %v", err)
+	}
+	defer master.Close()
+
+	type chunk struct {
+		data []byte
+		err  error
+	}
+	reads := make(chan chunk, 16)
+	go func() {
+		b := make([]byte, 4096)
+		for {
+			n, err := master.Read(b)
+			if n > 0 {
+				d := make([]byte, n)
+				copy(d, b[:n])
+				reads <- chunk{data: d}
+			}
+			if err != nil {
+				reads <- chunk{err: err}
+				return
+			}
+		}
+	}()
+
+	var buf strings.Builder
+	st := &pstate{}
+	result := ""
+	overall := time.NewTimer(connectTimeout)
+	defer overall.Stop()
+
+loop:
+	for {
+		idle := time.NewTimer(400 * time.Millisecond)
+		select {
+		case c := <-reads:
+			idle.Stop()
+			if c.err != nil {
+				break loop // child closed the pty (likely exited)
+			}
+			text := string(c.data)
+			if verbose {
+				fmt.Print(scrub(text, secrets))
+			}
+			buf.WriteString(text)
+			if successRE.MatchString(buf.String()) {
+				result = "connected"
+				break loop
+			}
+			if failureRE.MatchString(buf.String()) {
+				result = "failed"
+				break loop
+			}
+		case <-idle.C:
+			// No output for a moment: the client is likely waiting at a prompt.
+			line, label, ok := decide(buf.String(), p, st)
+			if ok {
+				info("-> %s", label)
+				master.WriteString(line + "\n")
+				buf.Reset()
+				if st.fatal != "" {
+					result = "fatal"
+					break loop
+				}
+			}
+		case <-overall.C:
+			idle.Stop()
+			result = "timeout"
+			break loop
+		}
+	}
+
+	_ = cmd.Wait()
+
+	switch result {
+	case "connected":
+		info("connected.")
+		return 0
+	case "fatal":
+		die(2, "%s", st.fatal)
+	case "failed":
+		die(2, "connection failed (check credentials / OTP / server).")
+	case "timeout":
+		die(3, "timed out after %s. Re-run with -v to see the prompts.", connectTimeout)
+	}
+	// Child exited with no explicit marker — confirm via `vpn state`.
+	info("session ended; verifying state…")
+	if isConnected(vpn) {
+		info("connected.")
+		return 0
+	}
+	die(2, "not connected after session ended (run `anyconnect status`).")
+	return 2
+}
+
+func run(vpn string, args ...string) (int, string) {
+	cmd := exec.Command(vpn, args...)
+	out, _ := cmd.CombinedOutput()
+	code := 0
+	if cmd.ProcessState != nil {
+		code = cmd.ProcessState.ExitCode()
+	}
+	return code, string(out)
+}
+
+func isConnected(vpn string) bool {
+	_, out := run(vpn, "state")
+	return regexp.MustCompile(`(?i)state:\s*connected`).MatchString(out)
+}
+
+// --- subcommands -------------------------------------------------------------
+
+func cmdConnect(profileName string, verbose bool) int {
+	vpn := findVPN()
+	path := findConfig(true)
+	warnIfWorldReadable(path)
+	return connect(vpn, getProfile(loadConfig(path), profileName), verbose)
+}
+
+func cmdSimple(args ...string) int {
+	vpn := findVPN()
+	code, out := run(vpn, args...)
+	fmt.Print(out)
+	return code
+}
+
+func cmdList() int {
+	cfg := loadConfig(findConfig(true))
+	for _, name := range cfg.order {
+		otp := "   "
+		if cfg.sections[name]["secret"] != "" {
+			otp = "otp"
+		}
+		fmt.Printf("%-14s %s  %s\n", name, otp, cfg.sections[name]["url"])
+	}
+	return 0
+}
+
+func cmdOTP(profileName string) int {
+	p := getProfile(loadConfig(findConfig(true)), profileName)
+	if p.secret == "" {
+		die(1, "profile [%s] has no secret", profileName)
+	}
+	fmt.Println(totp(p.secret))
+	return 0
+}
+
+func cmdInit() int {
+	dest := defaultConfig()
+	if _, err := os.Stat(dest); err == nil {
+		info("config already exists at %s (not overwriting).", dest)
+		return 0
+	}
+	if _, ok := seedConfig(); ok {
+		info("created %s — edit it with your real passwords/secrets.", dest)
+		return 0
+	}
+	die(1, "no example template found to create the config from.")
+	return 1
+}
+
+const usage = `anyconnect — auto-connect Cisco Secure Client VPN from a profile
+
+usage:
+  anyconnect <profile>        connect (shorthand for: connect <profile>)
+  anyconnect connect <profile> [-v]
+  anyconnect disconnect       drop the active VPN
+  anyconnect status           show VPN state
+  anyconnect list             list profiles
+  anyconnect otp <profile>    print the current one-time passcode
+  anyconnect init             create the config from the template
+`
+
+func main() {
+	args := os.Args[1:]
+	if len(args) == 0 {
+		fmt.Print(usage)
+		return
+	}
+
+	cmd := args[0]
+	rest := args[1:]
+	known := map[string]bool{
+		"connect": true, "disconnect": true, "down": true, "status": true,
+		"state": true, "list": true, "otp": true, "init": true,
+		"-h": true, "--help": true,
+	}
+	if !known[cmd] { // bare `anyconnect <profile>`
+		cmd, rest = "connect", args
+	}
+
+	switch cmd {
+	case "-h", "--help":
+		fmt.Print(usage)
+	case "connect":
+		verbose := false
+		var name string
+		for _, a := range rest {
+			switch a {
+			case "-v", "--verbose":
+				verbose = true
+			default:
+				name = a
+			}
+		}
+		if name == "" {
+			die(1, "connect needs a profile name")
+		}
+		os.Exit(cmdConnect(name, verbose))
+	case "disconnect", "down":
+		os.Exit(cmdSimple("disconnect"))
+	case "status", "state":
+		os.Exit(cmdSimple("state"))
+	case "list":
+		os.Exit(cmdList())
+	case "otp":
+		if len(rest) == 0 {
+			die(1, "otp needs a profile name")
+		}
+		os.Exit(cmdOTP(rest[0]))
+	case "init":
+		os.Exit(cmdInit())
+	}
+}
