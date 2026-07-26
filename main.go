@@ -49,6 +49,20 @@ func die(code int, format string, a ...any) {
 	os.Exit(code)
 }
 
+// exitErr carries an exit code out of the connect path so the code can be
+// tested. Exit codes: 1 config/usage, 2 authentication or verification,
+// 3 timeout, 4 GUI conflict.
+type exitErr struct {
+	code int
+	msg  string
+}
+
+func (e *exitErr) Error() string { return e.msg }
+
+func failf(code int, format string, a ...any) error {
+	return &exitErr{code: code, msg: fmt.Sprintf(format, a...)}
+}
+
 // --- paths -------------------------------------------------------------------
 
 func defaultConfig() string {
