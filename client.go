@@ -4,8 +4,9 @@ package main
 //
 // The wording of the client's output differs between AnyConnect 4.x and Secure
 // Client 5.x, so three mutually redundant signals are read and any one of them
-// is enough. A connected tunnel whose host cannot be determined is represented
-// explicitly (connected=true, host and serverAddr both empty) rather than being
+// is enough. A connected tunnel whose host cannot be determined — nothing
+// reported at all, or only an address when the profile names a hostname — is
+// represented explicitly by compareHost's hostUnknown rather than being
 // collapsed into either "matches" or "does not match": callers must take the
 // conservative branch for it.
 
@@ -45,11 +46,6 @@ func parseClientState(out string) clientState {
 	return st
 }
 
-// hostKnown reports whether we could tell which server the client is on.
-func (st clientState) hostKnown() bool {
-	return st.host != "" || st.serverAddr != ""
-}
-
 func (st clientState) describe() string {
 	if st.host != "" {
 		return st.host
@@ -75,22 +71,58 @@ func normalizeHost(s string) string {
 	return strings.TrimSuffix(s, ".")
 }
 
-// sameHost reports whether the client is on the server the profile names.
-func sameHost(profileURL string, st clientState) bool {
+// hostVerdict is the outcome of comparing the profile's url with what the client
+// reports. hostUnknown is a first-class answer, not a shade of hostMismatch: a
+// hostname cannot be compared with a bare address without resolving one, and
+// treating that as a definite mismatch made connect() report a failure for a
+// tunnel that had just come up and made preflight tear down a good tunnel on
+// every invocation.
+type hostVerdict int
+
+const (
+	hostMatch hostVerdict = iota
+	hostMismatch
+	hostUnknown
+)
+
+func (v hostVerdict) String() string {
+	switch v {
+	case hostMatch:
+		return "hostMatch"
+	case hostMismatch:
+		return "hostMismatch"
+	default:
+		return "hostUnknown"
+	}
+}
+
+// compareHost reports whether the client is on the server the profile names.
+func compareHost(profileURL string, st clientState) hostVerdict {
 	want := normalizeHost(profileURL)
 	if want == "" {
-		return false
+		return hostUnknown
 	}
-	if st.host != "" && normalizeHost(st.host) == want {
-		return true
+	// The client named a host, so the comparison is definitive either way.
+	if st.host != "" {
+		if normalizeHost(st.host) == want {
+			return hostMatch
+		}
+		return hostMismatch
 	}
-	// A profile may name the gateway by IP while the client reports only an
-	// address; compare those directly. A hostname is never compared against an
-	// address, because we cannot resolve one without a network round trip.
-	if st.serverAddr != "" && net.ParseIP(want) != nil {
-		return st.serverAddr == want
+	if st.serverAddr != "" {
+		// A profile may name the gateway by IP while the client reports only an
+		// address; those compare directly. A hostname is never compared against
+		// an address — resolving one would need a network round trip — so that
+		// pair is incomparable, which is unknown rather than a mismatch.
+		if net.ParseIP(want) != nil {
+			if st.serverAddr == want {
+				return hostMatch
+			}
+			return hostMismatch
+		}
+		return hostUnknown
 	}
-	return false
+	return hostUnknown
 }
 
 func queryState(vpn string) clientState {

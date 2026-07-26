@@ -620,19 +620,24 @@ loop:
 	// its startup banner, so a success marker is not by itself evidence that
 	// this attempt did anything. Confirm against the server we are actually on.
 	cur := queryState(vpn)
-	switch {
-	case cur.connected && sameHost(p.url, cur):
+	if !cur.connected {
+		return failf(2, "session ended but not connected (run `anyconnect status`).")
+	}
+	switch compareHost(p.url, cur) {
+	case hostMatch:
 		info("connected to %s.", cur.describe())
 		return nil
-	case cur.connected && !cur.hostKnown():
-		info("connected, but this client version did not report the server "+
-			"name, so it could not be confirmed as %s.", p.url)
-		return nil
-	case cur.connected:
+	case hostMismatch:
 		return failf(2, "connected to %s, not the requested %s",
 			cur.describe(), p.url)
 	default:
-		return failf(2, "session ended but not connected (run `anyconnect status`).")
+		// Nothing comparable was reported. preflight guaranteed a disconnected
+		// starting point, so a connected state here is necessarily the result of
+		// this attempt; accept it but say the host was not confirmed.
+		info("connected to %s, but this client version did not report a name "+
+			"that can be compared with %s, so it could not be confirmed.",
+			cur.describe(), p.url)
+		return nil
 	}
 }
 

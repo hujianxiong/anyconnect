@@ -52,11 +52,20 @@ func preflight(p *profile, e env, force bool) (bool, error) {
 	cur := e.state()
 	guiHandled := false
 	if cur.connected {
-		if sameHost(p.url, cur) {
+		verdict := compareHost(p.url, cur)
+		if verdict == hostMatch {
 			info("already connected to %s.", cur.describe())
 			return true, nil
 		}
-		info("connected to %s — disconnecting to switch to %s", cur.describe(), p.url)
+		if verdict == hostMismatch {
+			info("connected to %s — disconnecting to switch to %s", cur.describe(), p.url)
+		} else {
+			// Incomparable: nothing reported, or only an address while the
+			// profile names a hostname. Assuming a match is the original bug, so
+			// disconnect — but do not claim it is a different server.
+			info("connected, but the client did not report a name that can be "+
+				"compared with %s — disconnecting to be sure", p.url)
+		}
 		err := e.disconnect()
 		if err != nil {
 			// `vpn disconnect` may itself be blocked by the GUI holding the

@@ -77,21 +77,17 @@ func TestParseClientState(t *testing.T) {
 	}
 }
 
-func TestClientStateHostKnownAndDescribe(t *testing.T) {
+func TestClientStateDescribe(t *testing.T) {
 	cases := []struct {
-		name      string
-		st        clientState
-		wantKnown bool
-		wantDesc  string
+		name     string
+		st       clientState
+		wantDesc string
 	}{
-		{"host", clientState{connected: true, host: "a.example.com"}, true, "a.example.com"},
-		{"addr-only", clientState{connected: true, serverAddr: "198.51.100.7"}, true, "198.51.100.7"},
-		{"unknown", clientState{connected: true}, false, "an unknown server"},
+		{"host", clientState{connected: true, host: "a.example.com"}, "a.example.com"},
+		{"addr-only", clientState{connected: true, serverAddr: "198.51.100.7"}, "198.51.100.7"},
+		{"unknown", clientState{connected: true}, "an unknown server"},
 	}
 	for _, c := range cases {
-		if got := c.st.hostKnown(); got != c.wantKnown {
-			t.Errorf("[%s] hostKnown() = %v, want %v", c.name, got, c.wantKnown)
-		}
 		if got := c.st.describe(); got != c.wantDesc {
 			t.Errorf("[%s] describe() = %q, want %q", c.name, got, c.wantDesc)
 		}
@@ -117,33 +113,46 @@ func TestNormalizeHost(t *testing.T) {
 	}
 }
 
-func TestSameHost(t *testing.T) {
+func TestCompareHost(t *testing.T) {
 	cases := []struct {
 		name string
 		url  string
 		st   clientState
-		want bool
+		want hostVerdict
 	}{
 		{"exact", "vpn.example.com",
-			clientState{connected: true, host: "vpn.example.com"}, true},
+			clientState{connected: true, host: "vpn.example.com"}, hostMatch},
 		{"url-has-port", "vpn.example.com:443",
-			clientState{connected: true, host: "vpn.example.com"}, true},
+			clientState{connected: true, host: "vpn.example.com"}, hostMatch},
 		{"case-and-trailing-dot", "VPN.Example.com",
-			clientState{connected: true, host: "vpn.example.com."}, true},
+			clientState{connected: true, host: "vpn.example.com."}, hostMatch},
 		{"different-host", "b.example.com",
-			clientState{connected: true, host: "a.example.com"}, false},
+			clientState{connected: true, host: "a.example.com"}, hostMismatch},
+		// A named host is definitive even when an unrelated address is also
+		// reported: the name is the stronger signal.
+		{"named-host-wins-over-addr", "vpn.example.com",
+			clientState{connected: true, host: "vpn.example.com", serverAddr: "198.51.100.10"},
+			hostMatch},
 		{"url-is-ip-matches-server-addr", "198.51.100.10:443",
-			clientState{connected: true, serverAddr: "198.51.100.10"}, true},
+			clientState{connected: true, serverAddr: "198.51.100.10"}, hostMatch},
 		{"url-is-ip-differs-from-server-addr", "198.51.100.11",
-			clientState{connected: true, serverAddr: "198.51.100.10"}, false},
-		{"host-unknown", "vpn.example.com", clientState{connected: true}, false},
-		{"empty-url", "", clientState{connected: true, host: "a.example.com"}, false},
-		{"hostname-url-does-not-match-ip", "vpn.example.com",
-			clientState{connected: true, serverAddr: "198.51.100.10"}, false},
+			clientState{connected: true, serverAddr: "198.51.100.10"}, hostMismatch},
+		{"nothing-reported", "vpn.example.com",
+			clientState{connected: true}, hostUnknown},
+		{"empty-url", "", clientState{connected: true, host: "a.example.com"}, hostUnknown},
+		// The 5.x shape: Connected plus a Server Address, no "notice: Connected
+		// to" line. A hostname cannot be compared with an address without DNS, so
+		// this is incomparable — not a mismatch. Calling it a mismatch made
+		// connect() fail a successful connection and made preflight tear down a
+		// good tunnel on every invocation.
+		{"hostname-url-vs-addr-only-is-unknown", "vpn.example.com",
+			clientState{connected: true, serverAddr: "198.51.100.10"}, hostUnknown},
+		{"5x-fixture-shape", "vpn.example.com",
+			parseClientState(stats5xConnected), hostUnknown},
 	}
 	for _, c := range cases {
-		if got := sameHost(c.url, c.st); got != c.want {
-			t.Errorf("[%s] sameHost(%q, %+v) = %v, want %v",
+		if got := compareHost(c.url, c.st); got != c.want {
+			t.Errorf("[%s] compareHost(%q, %+v) = %v, want %v",
 				c.name, c.url, c.st, got, c.want)
 		}
 	}

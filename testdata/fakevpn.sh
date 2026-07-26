@@ -7,6 +7,9 @@
 #
 # FAKEVPN_STATE    path to a file holding "Disconnected" or "Connected:<host>"
 # FAKEVPN_SCENARIO which connect behaviour to act out (default: simple)
+# FAKEVPN_STATS    "notice" (default) prints the 4.x "notice: Connected to
+#                  <host>." line; "addronly" prints only a Secure Client 5.x
+#                  style "Server Address:" field, so the host is never named
 
 set -u
 : "${FAKEVPN_STATE:?FAKEVPN_STATE must be set}"
@@ -34,11 +37,22 @@ stats)
 	cur=$(current)
 	case "$cur" in
 	Connected:*)
-		echo "  >> notice: Connected to ${cur#Connected:}."
-		echo ""
-		echo "[ Connection Information ]"
-		echo ""
-		echo "    Connection State:            Connected"
+		if [ "${FAKEVPN_STATS:-notice}" = addronly ]; then
+			echo ""
+			echo "[ Connection Information ]"
+			echo ""
+			echo "    Connection State:            Connected"
+			echo ""
+			echo "[ Address Information ]"
+			echo ""
+			echo "    Server Address:              203.0.113.9"
+		else
+			echo "  >> notice: Connected to ${cur#Connected:}."
+			echo ""
+			echo "[ Connection Information ]"
+			echo ""
+			echo "    Connection State:            Connected"
+		fi
 		;;
 	*)
 		echo ""

@@ -51,16 +51,27 @@ func testProfile(t *testing.T, url string, timeout time.Duration) *profile {
 // connect() writes to stdout, so this is how it is inspected.
 func captureStdout(t *testing.T) func() string {
 	t.Helper()
+	return captureStream(t, &os.Stdout)
+}
+
+// captureStderr does the same for the diagnostics stream that info() writes to.
+func captureStderr(t *testing.T) func() string {
+	t.Helper()
+	return captureStream(t, &os.Stderr)
+}
+
+func captureStream(t *testing.T, target **os.File) func() string {
+	t.Helper()
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatalf("os.Pipe: %v", err)
 	}
-	saved := os.Stdout
-	os.Stdout = w
+	saved := *target
+	*target = w
 	restored := false
 	restore := func() {
 		if !restored {
-			os.Stdout, restored = saved, true
+			*target, restored = saved, true
 			_ = w.Close()
 		}
 	}
@@ -156,6 +167,32 @@ func TestConnectVerboseDoesNotLeakTheOneTimePasscode(t *testing.T) {
 	}
 	if strings.Contains(transcript, "hunter2") {
 		t.Errorf("transcript = %q, want the password masked", transcript)
+	}
+}
+
+// A Secure Client 5.x-shaped report (Connected + "Server Address:", no host
+// name) against a profile that names a hostname is *incomparable*, not a
+// mismatch. Treating it as a mismatch failed a connection that had genuinely
+// succeeded.
+func TestConnectAcceptsAnUnconfirmableHost(t *testing.T) {
+	vpn := fakeVPN(t, "simple", "Disconnected")
+	t.Setenv("FAKEVPN_STATS", "addronly")
+	p := testProfile(t, "vpn.example.com", 20*time.Second)
+	if err := connect(vpn, p, false); err != nil {
+		t.Fatalf("connect = %v, want nil — an unconfirmable host is not a mismatch", err)
+	}
+}
+
+// An address-only report that *disagrees* with an IP-valued profile url is still
+// a definite mismatch: both sides are addresses, so they are comparable.
+func TestConnectRejectsAMismatchedAddress(t *testing.T) {
+	vpn := fakeVPN(t, "simple", "Disconnected")
+	t.Setenv("FAKEVPN_STATS", "addronly")
+	p := testProfile(t, "198.51.100.10", 20*time.Second)
+	ee := wantExitCode(t, connect(vpn, p, false), 2)
+	if !strings.Contains(ee.msg, "203.0.113.9") ||
+		!strings.Contains(ee.msg, "198.51.100.10") {
+		t.Errorf("message = %q, want it to name both addresses", ee.msg)
 	}
 }
 

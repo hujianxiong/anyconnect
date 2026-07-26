@@ -84,6 +84,28 @@ func TestPreflightAlreadyOnTargetSkips(t *testing.T) {
 	}
 }
 
+// The 5.x shape: the client reports only "Server Address:", and the profile also
+// names the gateway by IP, so the pair *is* comparable and must compare equal.
+// Routing this through the mismatch branch tore down a good tunnel on every
+// invocation, breaking the documented idempotence.
+func TestPreflightAlreadyOnTargetByAddressSkips(t *testing.T) {
+	f := &fakeEnv{states: []clientState{{connected: true, serverAddr: "203.0.113.9"}}}
+	skip, err := preflight(tprof("203.0.113.9"), f.env(), false)
+	if err != nil {
+		t.Fatalf("err = %v, want nil", err)
+	}
+	if !skip {
+		t.Error("skip = false, want true when the reported address is the requested one")
+	}
+	if f.disconnects != 0 {
+		t.Errorf("disconnect called %d times, want 0 — the tunnel must be untouched",
+			f.disconnects)
+	}
+	if f.guisCalls != 0 {
+		t.Errorf("guis() called %d times, want 0", f.guisCalls)
+	}
+}
+
 func TestPreflightDisconnectsWhenOnAnotherServer(t *testing.T) {
 	f := &fakeEnv{states: []clientState{{connected: true, host: "old.example.com"}}}
 	skip, err := preflight(tprof("new.example.com"), f.env(), false)
@@ -105,6 +127,30 @@ func TestPreflightDisconnectsWhenHostIsUnknown(t *testing.T) {
 	}
 	if f.disconnects != 1 {
 		t.Errorf("disconnect called %d times, want 1", f.disconnects)
+	}
+}
+
+// Hostname profile, address-only client report: still disconnect (conservative),
+// but the reported reason must not claim a different server — nothing was
+// compared.
+func TestPreflightDisconnectsWhenHostIsIncomparable(t *testing.T) {
+	f := &fakeEnv{states: []clientState{{connected: true, serverAddr: "203.0.113.9"}}}
+	read := captureStderr(t)
+	skip, err := preflight(tprof("new.example.com"), f.env(), false)
+	msgs := read()
+	if err != nil || skip {
+		t.Fatalf("skip=%v err=%v, want false/nil", skip, err)
+	}
+	if f.disconnects != 1 {
+		t.Errorf("disconnect called %d times, want 1", f.disconnects)
+	}
+	if strings.Contains(msgs, "switch to") {
+		t.Errorf("message = %q, want it not to claim a different server — "+
+			"nothing comparable was reported", msgs)
+	}
+	if !strings.Contains(msgs, "did not report a name") {
+		t.Errorf("message = %q, want it to say the client reported no comparable name",
+			msgs)
 	}
 }
 

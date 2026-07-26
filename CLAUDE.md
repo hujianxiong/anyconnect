@@ -37,8 +37,14 @@ Files in `package main`:
   TOTP, the `decide()` state machine, the connection driver, and subcommand
   dispatch.
 - **`client.go`** — reading what the client reports about the current tunnel:
-  `parseClientState` (pure, version-tolerant), `queryState`, `sameHost`,
-  `waitDisconnected`.
+  `parseClientState` (pure, version-tolerant), `queryState`, `compareHost`,
+  `waitDisconnected`. `compareHost` returns a three-way `hostVerdict`
+  (`hostMatch` / `hostMismatch` / `hostUnknown`) — never a bool. A hostname is
+  never compared against a bare address (that would need DNS), so
+  "client reported only `Server Address:` while the profile names a hostname" is
+  `hostUnknown`, not a mismatch: `connect` accepts it with an
+  "could not be confirmed" warning and `preflight` disconnects conservatively
+  without claiming it is on a different server.
 - **`process.go`** — finding and ending the GUI front end: `parseGUIProcs`
   (pure), `guiProcesses`, `killProc`.
 - **`preflight.go`** — the `env` injection struct and `preflight()`, which
