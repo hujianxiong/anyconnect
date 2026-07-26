@@ -8,3 +8,6 @@
 # the seeded user config — never commit real credentials
 .anyconnectconfig.ini
 config.ini
+
+# locally built binary (README: go build -o anyconnect .)
+/anyconnect
