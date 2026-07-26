@@ -81,6 +81,35 @@ func TestParseGUIProcsIgnoresJunkLines(t *testing.T) {
 	}
 }
 
+// Fixture for testing non-positive pid rejection.
+const psOutWithInvalidPIDs = `  PID COMM
+    0 /Applications/Cisco/Cisco Secure Client.app/Contents/MacOS/Cisco Secure Client
+   -1 /Applications/Cisco/Cisco Secure Client.app/Contents/MacOS/Cisco Secure Client
+  601 /Applications/Cisco/Cisco AnyConnect Secure Mobility Client.app/Contents/MacOS/Cisco AnyConnect Secure Mobility Client
+  605 /Applications/Cisco/Cisco Secure Client.app/Contents/MacOS/Cisco Secure Client
+`
+
+func TestParseGUIProcsRejectsNonPositivePIDs(t *testing.T) {
+	got := parseGUIProcs(psOutWithInvalidPIDs)
+	wantPIDs := map[int]bool{601: false, 605: false}
+	if len(got) != len(wantPIDs) {
+		t.Fatalf("parseGUIProcs returned %d procs (%v), want exactly %d",
+			len(got), got, len(wantPIDs))
+	}
+	for _, p := range got {
+		if _, ok := wantPIDs[p.pid]; !ok {
+			t.Errorf("unexpected pid %d (%s)", p.pid, p.path)
+			continue
+		}
+		wantPIDs[p.pid] = true
+	}
+	for pid, seen := range wantPIDs {
+		if !seen {
+			t.Errorf("pid %d was not selected", pid)
+		}
+	}
+}
+
 // killProc against a real child process — no VPN or Cisco client involved.
 func TestKillProcEndsARealProcess(t *testing.T) {
 	cmd := exec.Command("/bin/sh", "-c", "sleep 60")
@@ -100,4 +129,13 @@ func TestKillProcEndsARealProcess(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Errorf("pid %d is still alive after killProc", pid)
+}
+
+func TestKillProcRejectsNonPositivePIDs(t *testing.T) {
+	if err := killProc(0); err == nil {
+		t.Errorf("killProc(0) = nil, want non-nil error")
+	}
+	if err := killProc(-1); err == nil {
+		t.Errorf("killProc(-1) = nil, want non-nil error")
+	}
 }

@@ -14,6 +14,7 @@ package main
 // matched directory, so they cannot be selected however the list evolves.
 
 import (
+	"errors"
 	"os/exec"
 	"path"
 	"strconv"
@@ -56,7 +57,8 @@ func isGUIProcess(exe string) bool {
 
 // parseGUIProcs reads `ps -Ao pid,comm` output. The executable path may contain
 // spaces, so everything after the pid is taken as the path. Lines whose first
-// field is not a number (the header, blank lines) are skipped.
+// field is not a number (the header, blank lines) are skipped. Non-positive pids
+// are rejected.
 func parseGUIProcs(psOut string) []proc {
 	var out []proc
 	for _, line := range strings.Split(psOut, "\n") {
@@ -67,6 +69,9 @@ func parseGUIProcs(psOut string) []proc {
 		}
 		pid, err := strconv.Atoi(line[:i])
 		if err != nil {
+			continue
+		}
+		if pid <= 0 {
 			continue
 		}
 		exe := strings.TrimSpace(line[i:])
@@ -91,13 +96,20 @@ func guiProcesses() []proc {
 // than pkill so there is no pattern matching that could select the wrong
 // process. The GUI runs as the logged-in user, so no privileges are needed.
 func killProc(pid int) error {
+	if pid <= 0 {
+		return errors.New("killProc: pid must be positive")
+	}
 	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
 		return err
 	}
 	for i := 0; i < 30; i++ { // up to ~3s
 		time.Sleep(100 * time.Millisecond)
 		if err := syscall.Kill(pid, 0); err != nil {
-			return nil // it is gone
+			if errors.Is(err, syscall.ESRCH) {
+				return nil // it is gone
+			}
+			// Any other error (e.g. EPERM) means the process still exists, so keep polling
+			continue
 		}
 	}
 	return syscall.Kill(pid, syscall.SIGKILL)
