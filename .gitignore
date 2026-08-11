@@ -11,3 +11,6 @@ config.ini
 
 # locally built binary (README: go build -o anyconnect .)
 /anyconnect
+
+# machine-local Claude Code settings
+/.claude/settings.local.json
