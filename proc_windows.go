@@ -55,17 +55,32 @@ func systemRoot() string {
 }
 
 func guiProcesses() []proc {
-	// Absolute path, for the same reason /bin/ps is used on macOS. tasklist
-	// does not report executable paths, which the directory rule needs.
-	ps := filepath.Join(systemRoot(), `System32\WindowsPowerShell\v1.0\powershell.exe`)
-	out, err := exec.Command(ps, "-NoProfile", "-NonInteractive", "-Command",
-		"Get-Process -Name csc_ui,vpnui -ErrorAction SilentlyContinue | "+
-			"ForEach-Object { [string]$_.Id + [char]9 + $_.Path }").Output()
+	procs, err := listWinGUI()
 	if err != nil {
 		info("warning: could not list processes to check for the GUI client: %v", err)
 		return nil
 	}
-	return parseWinGUIProcs(string(out))
+	return procs
+}
+
+// winGUIQuery lists every process and filters by name, rather than
+// `Get-Process -Name csc_ui,vpnui`: that form fails (exit 1) whenever one of
+// the names is not running — always, since 4.x and 5.x never run together —
+// even with -ErrorAction SilentlyContinue, and the failure hid a running GUI.
+const winGUIQuery = "Get-Process | " +
+	"Where-Object { $_.ProcessName -eq 'csc_ui' -or $_.ProcessName -eq 'vpnui' } | " +
+	"ForEach-Object { [string]$_.Id + [char]9 + $_.Path }"
+
+func listWinGUI() ([]proc, error) {
+	// Absolute path, for the same reason /bin/ps is used on macOS. tasklist
+	// does not report executable paths, which the directory rule needs.
+	ps := filepath.Join(systemRoot(), `System32\WindowsPowerShell\v1.0\powershell.exe`)
+	out, err := exec.Command(ps, "-NoProfile", "-NonInteractive", "-Command",
+		winGUIQuery).Output()
+	if err != nil {
+		return nil, err
+	}
+	return parseWinGUIProcs(string(out)), nil
 }
 
 // killProc terminates the process. There is no graceful step: closing the
