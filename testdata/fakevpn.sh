@@ -103,6 +103,13 @@ wrongpw)
 	echo "  >> Login failed."
 	exit 1
 	;;
+userloop)
+	# Rejects the login by restarting it, as some servers do instead of
+	# printing a failure line.
+	printf 'Username: '
+	read -r user
+	while : ; do sleep 1; done
+	;;
 hang)
 	# Never answers again: exercises the connect timeout and child reaping.
 	while : ; do sleep 1; done

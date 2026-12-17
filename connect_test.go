@@ -247,6 +247,18 @@ func TestConnectReportsRejectedCredentialsAsExit2(t *testing.T) {
 	wantExitCode(t, connect(vpn, p, false), 2)
 }
 
+// A server that restarts the login instead of printing a failure line must be
+// reported as rejected credentials promptly, not after the whole timeout.
+func TestConnectReportsAUsernameRepromptAsExit2(t *testing.T) {
+	vpn := fakeVPN(t, "userloop", "Disconnected")
+	p := testProfile(t, "vpn.example.com", 20*time.Second)
+	start := time.Now()
+	wantExitCode(t, connect(vpn, p, false), 2)
+	if d := time.Since(start); d > 10*time.Second {
+		t.Errorf("took %s, want the rejection noticed well before the timeout", d)
+	}
+}
+
 // Guards the hang: the child sits at a prompt forever, so before waitOrKill
 // this test would never finish.
 func TestConnectTimesOutAndReturns(t *testing.T) {

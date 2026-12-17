@@ -140,6 +140,48 @@ func TestCertPromptWithTLSTrueIsFatal(t *testing.T) {
 	}
 }
 
+// A second Username: prompt means the login was rejected and restarted.
+// Before, decide recognised nothing and the connect sat until the timeout
+// (exit 3) instead of failing as rejected credentials (exit 2).
+func TestUsernameRepromptIsFatal(t *testing.T) {
+	st := &pstate{}
+	p := prof(nil)
+	decide("Username: ", p, st)
+	decide("Password: ", p, st)
+	got, ok := decide("Login failed.\nUsername: [alice]", p, st)
+	if !ok || got.line != "" || st.fatal == "" {
+		t.Errorf("username re-prompt: line=%q ok=%v fatal=%q; want \"\" / true / non-empty",
+			got.line, ok, st.fatal)
+	}
+}
+
+// A login banner that mentions certificate-ish words must not turn the next
+// ordinary prompt into a certificate answer — with tls=true that used to make
+// the connect fatal, with tls=false it typed "y" as the username.
+func TestCertWordsInABannerDoNotHijackAPrompt(t *testing.T) {
+	banner := "Security warning: authorised users only.\nUsername: "
+	for _, trusted := range []bool{true, false} {
+		st := &pstate{}
+		p := prof(func(p *profile) { p.tlsTrusted = trusted })
+		got, ok := decide(banner, p, st)
+		if !ok || got.line != "alice" || st.fatal != "" {
+			t.Errorf("tls=%v: line=%q ok=%v fatal=%q; want alice / true / empty",
+				trusted, got.line, ok, st.fatal)
+		}
+	}
+}
+
+// The cert warning may sit on the line above a bare "[y/n]" question; tls=true
+// must still decline it rather than fall through to the generic "y".
+func TestCertWarningAboveABareYesNoIsStillDeclined(t *testing.T) {
+	st := &pstate{}
+	p := prof(func(p *profile) { p.tlsTrusted = true })
+	got, ok := decide("Certificate is from an untrusted source.\n[y/n]: ", p, st)
+	if !ok || got.line != "n" || st.fatal == "" {
+		t.Errorf("line=%q ok=%v fatal=%q; want n / true / non-empty", got.line, ok, st.fatal)
+	}
+}
+
 func TestTOTPRFC6238Vector(t *testing.T) {
 	// RFC 6238 SHA1 vector: ASCII "12345678901234567890" at T=59 -> 94287082.
 	nowFunc = func() time.Time { return time.Unix(59, 0) }

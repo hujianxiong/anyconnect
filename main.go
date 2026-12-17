@@ -99,12 +99,12 @@ func findVPN() string {
 }
 
 // seedConfig writes the embedded template to ~/.anyconnectconfig.ini (0600).
-func seedConfig() (string, bool) {
+func seedConfig() string {
 	dest := defaultConfig()
 	if err := os.WriteFile(dest, []byte(exampleConfig), 0o600); err != nil {
 		die(1, "could not write %s: %v", dest, err)
 	}
-	return dest, true
+	return dest
 }
 
 func findConfig(create bool) string {
@@ -117,11 +117,12 @@ func findConfig(create bool) string {
 		}
 	}
 	if create {
-		if dest, ok := seedConfig(); ok {
-			info("created a starter config at %s", dest)
-			info("edit it with your real passwords/secrets, then re-run.")
-			os.Exit(0)
-		}
+		// Exit 1, not 0: nothing the user asked for has happened yet, and for
+		// `connect` a 0 would tell a calling script the VPN is up.
+		dest := seedConfig()
+		info("created a starter config at %s", dest)
+		info("edit it with your real passwords/secrets, then re-run.")
+		os.Exit(1)
 	}
 	die(1, "no config found. Create %s (see config.example.ini).", defaultConfig())
 	return ""
@@ -400,7 +401,11 @@ func decide(buf string, p *profile, st *pstate) (reply, bool) {
 	// 1. Untrusted server certificate. tls=false means we expect a self-signed
 	//    cert and accept the warning; tls=true means the cert should be valid,
 	//    so an untrusted prompt is anomalous and we decline.
-	if certRE.MatchString(buf) {
+	//    The warning wording may sit on lines above the question, so the whole
+	//    buffer is searched — but only when the last line is a yes/no question.
+	//    Otherwise a login banner that merely mentions e.g. "security warning"
+	//    would turn the following Username: prompt into a certificate answer.
+	if isYesNo(low) && certRE.MatchString(buf) {
 		if !p.tlsTrusted {
 			return reply{line: "y", label: "accept untrusted certificate (tls=false)"}, true
 		}
@@ -433,8 +438,13 @@ func decide(buf string, p *profile, st *pstate) (reply, bool) {
 		return reply{line: totp(p.secret), label: "one-time passcode", sensitive: true}, true
 	}
 
-	// 4. Username.
-	if userRE.MatchString(low) && !st.userSent {
+	// 4. Username. Asked again after we answered means the login was rejected
+	//    and the client restarted it; resending would loop until the timeout.
+	if userRE.MatchString(low) {
+		if st.userSent {
+			st.fatal = "server re-prompted for the username — credentials rejected"
+			return reply{label: "credentials rejected"}, true
+		}
 		st.userSent = true
 		return reply{line: p.username, label: "username"}, true
 	}
@@ -466,11 +476,16 @@ func decide(buf string, p *profile, st *pstate) (reply, bool) {
 	}
 
 	// 6. Generic yes/no continue.
-	if strings.Contains(low, "[y/n]") ||
-		strings.HasSuffix(strings.TrimRight(low, " \t\r"), "?") {
+	if isYesNo(low) {
 		return reply{line: "y", label: "accept prompt"}, true
 	}
 	return reply{}, false
+}
+
+// isYesNo reports whether a (lowercased) prompt line is a yes/no question.
+func isYesNo(low string) bool {
+	return strings.Contains(low, "[y/n]") ||
+		strings.HasSuffix(strings.TrimRight(low, " \t\r"), "?")
 }
 
 // scrub masks every secret in text. Replacement is longest-first, which is not
@@ -490,6 +505,67 @@ func scrub(text string, secrets []string) string {
 		}
 	}
 	return text
+}
+
+// streamScrubber masks secrets in output that arrives in arbitrary chunks.
+// Scrubbing each chunk on its own leaks a secret the pty happens to deliver
+// split across two reads: neither half matches. So the tail of the stream that
+// could still grow into a secret is held back until the next chunk decides it.
+type streamScrubber struct{ pending string }
+
+// push appends chunk and returns the part that is safe to print, masked.
+func (s *streamScrubber) push(chunk string, secrets []string) string {
+	s.pending += chunk
+	cut := holdFrom(s.pending, secrets)
+	out := scrub(s.pending[:cut], secrets)
+	s.pending = s.pending[cut:]
+	return out
+}
+
+// flush returns whatever is still held back, masked.
+func (s *streamScrubber) flush(secrets []string) string {
+	out := scrub(s.pending, secrets)
+	s.pending = ""
+	return out
+}
+
+// holdFrom returns the index from which raw must be held back: the start of the
+// longest suffix that is a proper prefix of some secret, moved earlier past any
+// complete secret occurrence that would otherwise be cut in two.
+func holdFrom(raw string, secrets []string) int {
+	cut := len(raw)
+	for _, sec := range secrets {
+		for k := min(len(sec)-1, len(raw)); k > 0; k-- {
+			if strings.HasSuffix(raw, sec[:k]) {
+				cut = min(cut, len(raw)-k)
+				break
+			}
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, sec := range secrets {
+			if sec == "" {
+				continue
+			}
+			for i := 0; ; {
+				j := strings.Index(raw[i:], sec)
+				if j < 0 {
+					break
+				}
+				start := i + j
+				if start >= cut {
+					break
+				}
+				if start+len(sec) > cut {
+					cut, changed = start, true
+					break
+				}
+				i = start + 1
+			}
+		}
+	}
+	return cut
 }
 
 // --- connection driver -------------------------------------------------------
@@ -527,21 +603,37 @@ func connect(vpn string, p *profile, verbose bool) error {
 		err  error
 	}
 	reads := make(chan chunk, 16)
+	// done releases the reader if it is blocked sending after the loop below
+	// has stopped receiving; the deferred master.Close unblocks its Read.
+	done := make(chan struct{})
+	defer close(done)
 	go func() {
 		b := make([]byte, 4096)
+		send := func(c chunk) bool {
+			select {
+			case reads <- c:
+				return true
+			case <-done:
+				return false
+			}
+		}
 		for {
 			n, err := master.Read(b)
 			if n > 0 {
 				d := make([]byte, n)
 				copy(d, b[:n])
-				reads <- chunk{data: d}
+				if !send(chunk{data: d}) {
+					return
+				}
 			}
 			if err != nil {
-				reads <- chunk{err: err}
+				send(chunk{err: err})
 				return
 			}
 		}
 	}()
+
+	var transcript streamScrubber
 
 	var buf strings.Builder
 	st := &pstate{}
@@ -560,7 +652,7 @@ loop:
 			}
 			text := string(c.data)
 			if verbose {
-				fmt.Print(scrub(text, secrets))
+				fmt.Print(transcript.push(text, secrets))
 			}
 			buf.WriteString(text)
 			if guiConflictRE.MatchString(buf.String()) {
@@ -599,6 +691,9 @@ loop:
 		}
 	}
 
+	if verbose {
+		fmt.Print(transcript.flush(secrets))
+	}
 	waitOrKill(cmd, 3*time.Second)
 
 	switch result {
@@ -721,12 +816,9 @@ func cmdInit() int {
 		info("config already exists at %s (not overwriting).", dest)
 		return 0
 	}
-	if _, ok := seedConfig(); ok {
-		info("created %s — edit it with your real passwords/secrets.", dest)
-		return 0
-	}
-	die(1, "no example template found to create the config from.")
-	return 1
+	seedConfig()
+	info("created %s — edit it with your real passwords/secrets.", dest)
+	return 0
 }
 
 const usage = `anyconnect — auto-connect Cisco Secure Client VPN from a profile
@@ -781,6 +873,12 @@ func main() {
 			case "-y", "--yes", "--force":
 				force = true
 			default:
+				if strings.HasPrefix(a, "-") {
+					die(1, "unknown option %s (see anyconnect --help)", a)
+				}
+				if name != "" {
+					die(1, "connect takes one profile name, got %s and %s", name, a)
+				}
 				name = a
 			}
 		}
