@@ -16,24 +16,41 @@ dependencies** (no Python or anything else required).
 
 ## Install
 
-Double-click **`anyconnect-<version>.pkg`** (built by `./build-pkg.sh`). It
-installs:
+No administrator rights needed (works on MDM-managed Macs) — installs into
+`~/.local/bin` from the latest GitHub release:
 
-- `/usr/local/bin/anyconnect` — the universal (arm64 + x86_64) binary
-- `/usr/local/share/anyconnect/config.example.ini` — the config template
+```bash
+curl -fsSL https://raw.githubusercontent.com/hujianxiong/anyconnect/main/install.sh | sh
+```
+
+It picks the arm64 or x86_64 build, verifies its SHA-256 against the release's
+`checksums.txt`, and creates `~/.anyconnectconfig.ini` (chmod 600) if missing.
+Options: `ANYCONNECT_VERSION=v1.2.0` pins a release, `ANYCONNECT_BIN_DIR=...`
+changes the install directory. If `~/.local/bin` is not on your `PATH` the
+script prints the line to add to your shell profile. Uninstall with
+`rm ~/.local/bin/anyconnect`.
 
 Then:
 
 ```bash
-anyconnect init        # creates ~/.anyconnectconfig.ini (chmod 600) from the template
 # edit ~/.anyconnectconfig.ini with your real passwords/secrets
 anyconnect list
 anyconnect <profile>
 ```
 
-> The package is unsigned by default — fine for your own machines. To distribute
-> to other Macs, sign + notarize (Gatekeeper blocks unsigned native binaries):
-> see the env vars at the top of `build-pkg.sh`.
+Alternatives: build from source with `go build -o anyconnect .`, or, with admin
+rights, the `.pkg` from `./build-pkg.sh` (installs to `/usr/local/bin`; sign +
+notarize via the env vars at the top of that script to distribute it).
+
+### Publishing a release
+
+Push a version tag; `.github/workflows/release.yml` runs the tests, builds
+`anyconnect_darwin_{arm64,amd64}.tar.gz` plus `checksums.txt`, and attaches
+them to a GitHub Release, which `install.sh` downloads from:
+
+```bash
+git tag v1.2.0 && git push origin v1.2.0
+```
 
 ## Usage
 
@@ -107,7 +124,7 @@ go test ./...                 # offline: TOTP, decide(), client/process parsers,
                               # preflight branches, and connect() end-to-end
                               # against testdata/fakevpn.sh
 go build -o anyconnect .      # local binary
-./build-pkg.sh 1.0.0          # universal binary + .pkg installer
+./build-pkg.sh 1.0.0          # universal binary + .pkg installer (needs admin to install)
 ```
 
 ## How it works

@@ -14,3 +14,4 @@ config.ini
 
 # machine-local Claude Code settings
 /.claude/settings.local.json
+dist/

@@ -19,6 +19,11 @@ go test ./...                 # offline: TOTP, decide(), client/process parsers,
 go vet ./...                  # clean on darwin and non-darwin
 go build -o anyconnect .      # local binary
 ./build-pkg.sh 1.0.0          # universal arm64+x86_64 binary -> anyconnect-1.0.0.pkg
+git tag v1.2.0 && git push origin v1.2.0
+                              # .github/workflows/release.yml builds per-arch
+                              # tarballs + checksums.txt into a GitHub Release;
+                              # install.sh (curl | sh) installs from it into
+                              # ~/.local/bin — no admin rights, for MDM Macs
 
 # Run against a throwaway config without touching ~/.anyconnectconfig.ini:
 ANYCONNECT_CONFIG=/path/to/config.ini ./anyconnect list
@@ -115,15 +120,20 @@ prompt is anomalous and is **declined** (`n` + `fatal`).
   `matrx-bj` / `matrx-bj2` in `config.example.ini`.
 - Config lives at `~/.anyconnectconfig.ini`. Discovery order:
   `$ANYCONNECT_CONFIG` → that path → `./config.ini`. If none exists, first run
-  seeds it from the bundled `config.example.ini` (chmod 600) and exits telling
+  seeds it from the bundled `config.example.ini` (chmod 600) and exits 1 telling
   the user to edit it.
 - Bare `anyconnect <profile>` is rewritten to `connect <profile>` in `main()`.
 - Diagnostics go to stderr (`info`/`die`); only payload (state output, OTP codes,
-  the `-v` dialogue) goes to stdout. `-v` output is scrubbed via `scrub()`.
+  the `-v` dialogue) goes to stdout. `-v` output goes through `streamScrubber`,
+  which holds back any tail that could still grow into a secret — scrubbing
+  chunk by chunk leaked a secret the pty delivered split across two reads.
 - `nowFunc` is the injection point for deterministic TOTP in tests.
-- Native binaries must be codesigned + notarized for distribution to other Macs
-  (`build-pkg.sh` env vars `SIGN_APP` / `SIGN_INSTALLER` / `NOTARY_PROFILE`);
-  unsigned is fine locally.
+- The `.pkg` must be codesigned + notarized for distribution to other Macs
+  (`build-pkg.sh` env vars `SIGN_APP` / `SIGN_INSTALLER` / `NOTARY_PROFILE`).
+  The curl install path does not need that: curl sets no quarantine flag, so
+  Gatekeeper does not assess the binary, and the Go linker's ad-hoc signature
+  satisfies Apple silicon. An MDM allow-list policy (e.g. Santa) can still
+  block it — that needs a Developer ID signature, not an installer change.
 - `tls` is **required** in every profile: `parseBool` rejects unrecognised
   values and `newProfile` rejects a missing `tls`, because the old silent
   default meant "accept any certificate".
@@ -162,6 +172,7 @@ a fixed prompt order.
 
 ## Generated artifacts (git-ignored)
 
-`build/` and `anyconnect-*.pkg` are produced by `build-pkg.sh`; `build/` is wiped
+`build/` and `anyconnect-*.pkg` are produced by `build-pkg.sh` (`dist/` by the
+release workflow); `build/` is wiped
 and recreated on each run. `~/.anyconnectconfig.ini` is the user's seeded config.
 None are tracked (see `.gitignore`).

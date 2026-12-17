@@ -1,0 +1,52 @@
+# Push a tag like v1.2.0 to build the macOS binaries and publish a GitHub
+# Release. install.sh downloads from that release, so users install with curl
+# into their home directory: no .pkg and no administrator rights.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # create the release and upload its assets
+
+jobs:
+  release:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Test
+        run: |
+          go vet ./...
+          go test ./...
+
+      - name: Build
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          mkdir -p dist
+          for arch in arm64 amd64; do
+            out="dist/anyconnect_darwin_${arch}"
+            mkdir -p "$out"
+            # The Go linker ad-hoc signs darwin binaries, which Apple silicon
+            # requires before it will run them.
+            CGO_ENABLED=0 GOOS=darwin GOARCH="$arch" go build -trimpath \
+              -ldflags "-s -w -X main.version=${VERSION}" -o "$out/anyconnect" .
+            cp config.example.ini README.md "$out/"
+            tar -C "$out" -czf "dist/anyconnect_darwin_${arch}.tar.gz" .
+          done
+          cp install.sh dist/
+          (cd dist && shasum -a 256 *.tar.gz install.sh > checksums.txt)
+          cat dist/checksums.txt
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" \
+            --generate-notes \
+            dist/*.tar.gz dist/install.sh dist/checksums.txt
