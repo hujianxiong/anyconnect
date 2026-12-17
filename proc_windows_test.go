@@ -20,51 +20,63 @@ func TestListWinGUISucceedsWithNoGUIRunning(t *testing.T) {
 	}
 }
 
-// End to end on a real process: a copy of the fake client named csc_ui.exe
-// under Program Files\Cisco\ must be found and ended. CI runners are
-// administrators; elsewhere the copy cannot be made and the test is skipped.
+// End to end on a real process, for both client generations: a copy of the
+// fake client placed where each GUI is installed must be found and ended. CI
+// runners are administrators; elsewhere the copy cannot be made and the test
+// is skipped.
 func TestListWinGUIFindsAndKillsAnInstalledGUI(t *testing.T) {
 	root := os.Getenv("ProgramFiles")
 	if root == "" {
 		t.Skip("ProgramFiles is not set")
 	}
-	dir := filepath.Join(root, "Cisco", "anyconnect-test-"+time.Now().Format("150405.000"))
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Skipf("cannot write under %s (not an administrator?): %v", root, err)
+	cases := []struct{ name, product, rel string }{
+		{"secure client 5.x", "Cisco Secure Client", `UI\csc_ui.exe`},
+		{"anyconnect 4.x", "Cisco AnyConnect Secure Mobility Client", `vpnui.exe`},
 	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
-	gui := filepath.Join(dir, "csc_ui.exe")
-	copyFile(t, fakeBin(t), gui)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			// A unique product folder, so a real installed client is never touched.
+			dir := filepath.Join(root, "Cisco",
+				c.product+" anyconnect-test "+time.Now().Format("150405.000"))
+			gui := filepath.Join(dir, c.rel)
+			if err := os.MkdirAll(filepath.Dir(gui), 0o755); err != nil {
+				t.Skipf("cannot write under %s (not an administrator?): %v", root, err)
+			}
+			t.Cleanup(func() { os.RemoveAll(dir) })
+			copyFile(t, fakeBin(t), gui)
 
-	cmd := exec.Command(gui, "sleep")
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("starting the fake GUI: %v", err)
-	}
-	exited := make(chan struct{})
-	go func() { _ = cmd.Wait(); close(exited) }()
-	t.Cleanup(func() { _ = cmd.Process.Kill() })
+			cmd := exec.Command(gui, "sleep")
+			if err := cmd.Start(); err != nil {
+				t.Fatalf("starting the fake GUI: %v", err)
+			}
+			exited := make(chan struct{})
+			go func() { _ = cmd.Wait(); close(exited) }()
+			t.Cleanup(func() { _ = cmd.Process.Kill(); <-exited })
 
-	procs, err := listWinGUI()
-	if err != nil {
-		t.Fatalf("listWinGUI = %v", err)
-	}
-	found := false
-	for _, p := range procs {
-		if p.pid == cmd.Process.Pid {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("listWinGUI = %v, want pid %d (%s) among them", procs, cmd.Process.Pid, gui)
-	}
+			procs, err := listWinGUI()
+			if err != nil {
+				t.Fatalf("listWinGUI = %v", err)
+			}
+			found := false
+			for _, p := range procs {
+				if p.pid == cmd.Process.Pid {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("listWinGUI = %v, want pid %d (%s) among them",
+					procs, cmd.Process.Pid, gui)
+			}
 
-	if err := killProc(cmd.Process.Pid); err != nil {
-		t.Fatalf("killProc = %v", err)
-	}
-	select {
-	case <-exited:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the fake GUI is still running after killProc")
+			if err := killProc(cmd.Process.Pid); err != nil {
+				t.Fatalf("killProc = %v", err)
+			}
+			select {
+			case <-exited:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the fake GUI is still running after killProc")
+			}
+		})
 	}
 }
 
