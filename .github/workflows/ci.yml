@@ -14,7 +14,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        # macOS on the Intel pool: the arm64 pool (macos-latest) has had
+        # capacity outages where jobs were never picked up and were cancelled.
+        # Nothing here is architecture-specific.
+        os: [macos-26-intel, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5

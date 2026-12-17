@@ -7,9 +7,10 @@
 #
 #   scripts/dist.sh 1.3.0
 #
-# Pure Go with CGO off, so every target cross-compiles from one machine. Run it
-# on macOS: the Go linker ad-hoc signs darwin binaries, which Apple silicon
-# requires, and `zip` is preinstalled there.
+# Pure Go with CGO off, so every target cross-compiles from one machine, macOS
+# or Linux. With CGO off Go links internally, and its own linker writes the
+# ad-hoc code signature Apple silicon requires, whatever the build host is.
+# Needs go, zip, tar and shasum.
 set -euo pipefail
 
 VERSION="${1:?usage: scripts/dist.sh <version>}"

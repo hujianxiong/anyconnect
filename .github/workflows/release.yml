@@ -16,7 +16,9 @@ jobs:
 
   release:
     needs: test
-    runs-on: macos-latest
+    # Packaging is pure cross-compilation, so it runs on Linux, which does not
+    # queue the way the macOS pools do.
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
 
