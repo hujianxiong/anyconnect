@@ -4,35 +4,10 @@ import (
 	"errors"
 	"io"
 	"os"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
 )
-
-// fakeVPN prepares the fake client and its state file, and returns the path to
-// pass as the `vpn` binary.
-func fakeVPN(t *testing.T, scenario, initialState string) string {
-	t.Helper()
-	if runtime.GOOS != "darwin" {
-		t.Skip("startPTY is implemented for darwin only")
-	}
-	script, err := filepath.Abs("testdata/fakevpn.sh")
-	if err != nil {
-		t.Fatalf("resolving the fake client: %v", err)
-	}
-	if fi, err := os.Stat(script); err != nil || fi.Mode()&0o111 == 0 {
-		t.Fatalf("%s must exist and be executable (err=%v)", script, err)
-	}
-	stateFile := filepath.Join(t.TempDir(), "state")
-	if err := os.WriteFile(stateFile, []byte(initialState+"\n"), 0o600); err != nil {
-		t.Fatalf("writing the fake state file: %v", err)
-	}
-	t.Setenv("FAKEVPN_STATE", stateFile)
-	t.Setenv("FAKEVPN_SCENARIO", scenario)
-	return script
-}
 
 func testProfile(t *testing.T, url string, timeout time.Duration) *profile {
 	t.Helper()

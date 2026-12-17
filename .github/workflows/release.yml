@@ -1,6 +1,6 @@
-# Push a tag like v1.2.0 to build the macOS binaries and publish a GitHub
-# Release. install.sh downloads from that release, so users install with curl
-# into their home directory: no .pkg and no administrator rights.
+# Push a tag like v1.3.0 to build the macOS and Windows archives and publish a
+# GitHub Release. install.sh / install.ps1 download from that release, so
+# users install into their own profile: no .pkg and no administrator rights.
 name: release
 
 on:
@@ -11,45 +11,27 @@ permissions:
   contents: write # create the release and upload its assets
 
 jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
   release:
+    needs: test
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
 
-      # Go 1.21 binaries lack LC_UUID, which current macOS dyld refuses to
-      # load; build with the newest release, never the go.mod minimum.
       - uses: actions/setup-go@v6
         with:
           go-version: stable
-          cache: false # no go.sum: the module has no dependencies
-
-      - name: Test
-        run: |
-          go vet ./...
-          go test ./...
+          cache: false
 
       - name: Build
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          mkdir -p dist
-          for arch in arm64 amd64; do
-            out="dist/anyconnect_darwin_${arch}"
-            mkdir -p "$out"
-            # The Go linker ad-hoc signs darwin binaries, which Apple silicon
-            # requires before it will run them.
-            CGO_ENABLED=0 GOOS=darwin GOARCH="$arch" go build -trimpath \
-              -ldflags "-s -w -X main.version=${VERSION}" -o "$out/anyconnect" .
-            cp config.example.ini README.md "$out/"
-            tar -C "$out" -czf "dist/anyconnect_darwin_${arch}.tar.gz" .
-          done
-          cp install.sh dist/
-          (cd dist && shasum -a 256 *.tar.gz install.sh > checksums.txt)
-          cat dist/checksums.txt
+        run: scripts/dist.sh "${GITHUB_REF_NAME#v}"
 
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" \
-            --generate-notes \
-            dist/*.tar.gz dist/install.sh dist/checksums.txt
+            --generate-notes dist/*.tar.gz dist/*.zip dist/install.sh \
+            dist/install.ps1 dist/checksums.txt

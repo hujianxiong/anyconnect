@@ -326,12 +326,12 @@ func TestWaitOrKillReapsAHungChild(t *testing.T) {
 	// The bug this guards: connect() used to call cmd.Wait() on a child that
 	// was still sitting at a prompt, so the timeout path blocked forever and
 	// the "timed out" message was never printed.
-	cmd := exec.Command("/bin/sh", "-c", "sleep 60")
+	cmd := exec.Command(fakeBin(t), "sleep")
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("could not start test child: %v", err)
 	}
 	done := make(chan struct{})
-	go func() { waitOrKill(cmd, 200*time.Millisecond); close(done) }()
+	go func() { waitOrKill(cmdChild{cmd}, 200*time.Millisecond); close(done) }()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
@@ -341,12 +341,12 @@ func TestWaitOrKillReapsAHungChild(t *testing.T) {
 }
 
 func TestWaitOrKillReturnsPromptlyForAChildThatExits(t *testing.T) {
-	cmd := exec.Command("/bin/sh", "-c", "exit 0")
+	cmd := exec.Command(fakeBin(t), "exit")
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("could not start test child: %v", err)
 	}
 	start := time.Now()
-	waitOrKill(cmd, 10*time.Second)
+	waitOrKill(cmdChild{cmd}, 10*time.Second)
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Errorf("waitOrKill took %v for a child that exits immediately", elapsed)
 	}

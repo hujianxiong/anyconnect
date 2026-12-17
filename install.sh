@@ -7,6 +7,7 @@
 # Settings (environment variables):
 #   ANYCONNECT_VERSION   release tag to install, e.g. v1.2.0 (default: latest)
 #   ANYCONNECT_BIN_DIR   where to put the binary (default: ~/.local/bin)
+#   ANYCONNECT_DOWNLOAD  base URL of the release files, for a mirror or a test
 #
 # To build from a source checkout instead:  go build -o anyconnect .
 set -eu
@@ -18,7 +19,7 @@ BIN_DIR="${ANYCONNECT_BIN_DIR:-$HOME/.local/bin}"
 say() { printf '%s\n' "$*"; }
 fail() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
-[ "$(uname -s)" = Darwin ] || fail "anyconnect supports macOS only."
+[ "$(uname -s)" = Darwin ] || fail "this installer is for macOS; on Windows use install.ps1 (see README)."
 
 case "$(uname -m)" in
 arm64) arch=arm64 ;;
@@ -35,7 +36,9 @@ x86_64)
 esac
 
 asset="anyconnect_darwin_${arch}.tar.gz"
-if [ "$VERSION" = latest ]; then
+if [ -n "${ANYCONNECT_DOWNLOAD:-}" ]; then
+	base="${ANYCONNECT_DOWNLOAD%/}"
+elif [ "$VERSION" = latest ]; then
 	base="https://github.com/$REPO/releases/latest/download"
 else
 	base="https://github.com/$REPO/releases/download/$VERSION"

@@ -3,7 +3,6 @@ package main
 import (
 	"os/exec"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -139,23 +138,22 @@ func TestParseGUIProcsRejectsNonPositivePIDs(t *testing.T) {
 
 // killProc against a real child process — no VPN or Cisco client involved.
 func TestKillProcEndsARealProcess(t *testing.T) {
-	cmd := exec.Command("/bin/sh", "-c", "sleep 60")
+	cmd := exec.Command(fakeBin(t), "sleep")
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("could not start test child: %v", err)
 	}
-	pid := cmd.Process.Pid
-	if err := killProc(pid); err != nil {
-		t.Fatalf("killProc(%d) = %v, want nil", pid, err)
+	// Reap concurrently so the ended child does not linger as a zombie.
+	exited := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(exited) }()
+	if err := killProc(cmd.Process.Pid); err != nil {
+		t.Fatalf("killProc(%d) = %v, want nil", cmd.Process.Pid, err)
 	}
-	_ = cmd.Wait() // reap, so the pid is not left as a zombie
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if err := syscall.Kill(pid, 0); err != nil {
-			return // gone, as expected
-		}
-		time.Sleep(50 * time.Millisecond)
+	select {
+	case <-exited:
+	case <-time.After(5 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Errorf("pid %d is still alive after killProc", cmd.Process.Pid)
 	}
-	t.Errorf("pid %d is still alive after killProc", pid)
 }
 
 func TestKillProcRejectsNonPositivePIDs(t *testing.T) {
@@ -164,5 +162,44 @@ func TestKillProcRejectsNonPositivePIDs(t *testing.T) {
 	}
 	if err := killProc(-1); err == nil {
 		t.Errorf("killProc(-1) = nil, want non-nil error")
+	}
+}
+
+// Shaped like the PowerShell query in proc_windows.go: "<pid>\t<path>".
+const winProcOut = "4120\tC:\\Program Files (x86)\\Cisco\\Cisco Secure Client\\UI\\csc_ui.exe\r\n" +
+	"4130\tC:\\Program Files (x86)\\Cisco\\Cisco AnyConnect Secure Mobility Client\\vpnui.exe\r\n" +
+	"4140\tC:\\Users\\someone\\Downloads\\vpnui.exe\r\n" +
+	"4150\t\r\n" +
+	"0\tC:\\Program Files (x86)\\Cisco\\Cisco Secure Client\\UI\\csc_ui.exe\r\n" +
+	"junk\r\n"
+
+func TestParseWinGUIProcsSelectsOnlyInstalledGUIs(t *testing.T) {
+	got := parseWinGUIProcs(winProcOut)
+	if len(got) != 2 || got[0].pid != 4120 || got[1].pid != 4130 {
+		t.Fatalf("parseWinGUIProcs = %v, want pids 4120 and 4130", got)
+	}
+}
+
+// The agent service and other Cisco helpers must never be selected, and a
+// user's own copy of a GUI name outside Program Files must not be either.
+func TestIsWinGUIProcessNeverSelectsTheAgent(t *testing.T) {
+	cases := []struct {
+		exe  string
+		want bool
+	}{
+		{`C:\Program Files (x86)\Cisco\Cisco Secure Client\UI\csc_ui.exe`, true},
+		{`C:\Program Files (x86)\Cisco\Cisco AnyConnect Secure Mobility Client\vpnui.exe`, true},
+		{`D:\Program Files\Cisco\Cisco Secure Client\UI\CSC_UI.EXE`, true},
+		{`C:\Program Files (x86)\Cisco\Cisco Secure Client\csc_vpnagent.exe`, false},
+		{`C:\Program Files (x86)\Cisco\Cisco AnyConnect Secure Mobility Client\vpnagent.exe`, false},
+		{`C:\Program Files (x86)\Cisco\Cisco Secure Client\vpncli.exe`, false},
+		{`C:\Users\someone\vpnui.exe`, false},
+		{`C:\Program Files\Other\vpnui.exe`, false},
+		{`vpnui.exe`, false},
+	}
+	for _, c := range cases {
+		if got := isWinGUIProcess(c.exe); got != c.want {
+			t.Errorf("isWinGUIProcess(%q) = %v, want %v", c.exe, got, c.want)
+		}
 	}
 }

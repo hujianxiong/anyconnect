@@ -2,28 +2,28 @@ package main
 
 // Asking the user a yes/no question.
 //
-// The question is read from /dev/tty rather than os.Stdin: stdin may be
-// redirected, and the connect path is about to hand a pty to the child
-// process. Anything other than an explicit yes is a no.
+// The question goes to the console itself (openConsole: /dev/tty, or CONIN$ /
+// CONOUT$ on Windows) rather than stdin/stdout: stdin may be redirected, and
+// the connect path is about to hand a terminal to the child process. Anything
+// other than an explicit yes is a no.
 
 import (
 	"bufio"
 	"fmt"
-	"os"
 	"strings"
 )
 
 func confirm(question string) bool {
-	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	in, out, closeFn, err := openConsole()
 	if err != nil {
-		info("cannot ask (no controlling terminal) — re-run with -y to proceed automatically")
+		info("cannot ask (no console) — re-run with -y to proceed automatically")
 		return false
 	}
-	defer tty.Close()
+	defer closeFn()
 
-	fmt.Fprintf(tty, "[anyconnect] %s [y/N]: ", question)
-	line, err := bufio.NewReader(tty).ReadString('\n')
-	if err != nil {
+	fmt.Fprintf(out, "[anyconnect] %s [y/N]: ", question)
+	line, err := bufio.NewReader(in).ReadString('\n')
+	if err != nil && line == "" {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(line)) {

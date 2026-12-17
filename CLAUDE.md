@@ -4,19 +4,22 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A macOS CLI (Go) that wraps Cisco Secure Client's `vpn` binary so connecting to
+A macOS + Windows CLI (Go) that wraps Cisco Secure Client's CLI (`vpn` /
+`vpncli.exe`) so connecting to
 a VPN is a single command (`anyconnect <profile>`). It auto-answers the client's
 interactive prompts from a profile in `~/.anyconnectconfig.ini`. The compiled
 binary is **self-contained — zero runtime dependencies** (no Python, no external
-Go modules: `go.mod` has no `require`s, and the pty is hand-rolled in stdlib).
+Go modules: `go.mod` has no `require`s, and the pty / ConPTY are hand-rolled in
+stdlib).
 
 ## Commands
 
 ```bash
 go test ./...                 # offline: TOTP, decide(), client/process parsers,
                               # preflight branches, and connect() end-to-end
-                              # against testdata/fakevpn.sh
-go vet ./...                  # clean on darwin and non-darwin
+                              # against the Go fake client in testdata/fakevpn
+                              # (built by fake_test.go); runs on macOS and Windows
+GOOS=windows go vet ./...     # vet must stay clean for darwin, windows and linux
 go build -o anyconnect .      # local binary
 ./build-pkg.sh 1.0.0          # universal arm64+x86_64 binary -> anyconnect-1.0.0.pkg
 git tag v1.2.0 && git push origin v1.2.0
@@ -30,7 +33,9 @@ ANYCONNECT_CONFIG=/path/to/config.ini ./anyconnect list
 ```
 
 `disconnect`/`status` and a real connection need the Cisco client at
-`/opt/cisco/secureclient/bin/vpn` (4.x installs to `/opt/cisco/anyconnect/bin/vpn`).
+`/opt/cisco/secureclient/bin/vpn` (4.x installs to `/opt/cisco/anyconnect/bin/vpn`),
+or on Windows `vpncli.exe` under `Program Files (x86)\Cisco\<product>\`
+(`vpnCandidates` in `proc_windows.go`).
 Everything else — `list`, `otp`, `init`, and the whole test suite including
 `connect()` — runs without it.
 
@@ -55,16 +60,30 @@ Files in `package main`:
 - **`preflight.go`** — the `env` injection struct and `preflight()`, which
   brings the client into a state where connecting can succeed.
 - **`confirm.go`** — yes/no prompt read from `/dev/tty`.
+- **`pty.go`** — the `child` interface (`Wait`/`Kill`) that `startPTY` returns
+  on every platform, and `cmdChild` adapting `*exec.Cmd`.
+- **`pty_windows.go`** — ConPTY (`CreatePseudoConsole` + `CreateProcessW` with
+  `STARTUPINFOEX`) via `syscall`/`unsafe`. Gotchas: the output pipe never hits
+  EOF on child exit, so a watcher closes the pseudo console after the process
+  ends; `STARTF_USESTDHANDLES` (null handles) stops the child inheriting our
+  redirected stdio; replies end in `\r` (`enterKey`), not `\n`.
+- **`ansi.go`** — `termStripper`: streaming removal of VT sequences from
+  ConPTY output (CUP to column 1 → newline, cursor-forward → spaces, rest
+  dropped; a split trailing sequence is held back). A no-op on macOS.
+- **`proc_unix.go` / `proc_windows.go`** — per-OS touch points:
+  `vpnCandidates`, `enterKey`, `checkConfigPerms`, `isExecutable`,
+  `guiProcesses`, `killProc`, `openConsole` (for `confirm`).
 - **`pty_darwin.go`** — a minimal pseudo-terminal (`/dev/ptmx` + the darwin
   `TIOCPTYGNAME/GRANT/UNLK` ioctls) using only `syscall`/`unsafe`. This exists
   because the Cisco client reads credentials straight from the controlling tty;
   a plain stdin pipe does not work. It's what `creack/pty` does internally,
   vendored so there are no module dependencies. Build-tagged `//go:build darwin`.
-- **`pty_other.go`** — `//go:build !darwin` stub, so `go vet ./...` and
+- **`pty_other.go`** — `//go:build !darwin && !windows` stub, so `go vet ./...` and
   `go build ./...` work on any platform.
 - Tests: `decide_test.go`, `client_test.go`, `process_test.go`,
   `preflight_test.go`, `profile_test.go`, `connect_test.go`, plus
-  `testdata/fakevpn.sh`.
+  `scrub_test.go`, `ansi_test.go`, `fake_test.go` (builds `testdata/fakevpn`,
+  a Go fake of the Cisco CLI, once per run).
 
 The non-obvious core is the **prompt-matching driver**, not the CLI plumbing:
 
@@ -119,7 +138,7 @@ prompt is anomalous and is **declined** (`n` + `fatal`).
   error — the source data had two `[matrx-bj]` blocks, split into
   `matrx-bj` / `matrx-bj2` in `config.example.ini`.
 - Config lives at `~/.anyconnectconfig.ini`. Discovery order:
-  `$ANYCONNECT_CONFIG` → that path → `./config.ini`. If none exists, first run
+  `$ANYCONNECT_CONFIG` → that path → `./config.ini` (`~` is `%USERPROFILE%` on Windows). If none exists, first run
   seeds it from the bundled `config.example.ini` (chmod 600) and exits 1 telling
   the user to edit it.
 - Bare `anyconnect <profile>` is rewritten to `connect <profile>` in `main()`.
@@ -154,12 +173,17 @@ prompt is anomalous and is **declined** (`n` + `fatal`).
   (`/Library/SystemExtensions/…`) is outside both prefixes; `vpnagentd` is under
   `/opt/cisco/` but its basename is not `vpnui`, so it can never be selected.
   Keep both guards — the daemon exclusion is structural, not a name list.
+  On Windows, `isWinGUIProcess` requires the basename `csc_ui.exe`/`vpnui.exe`
+  **and** a `<drive>:\Program Files…\…\Cisco\` path; the agent service
+  (`vpnagent.exe`/`csc_vpnagent.exe`) has neither name. `guiProcesses` gets
+  paths from PowerShell by absolute path (tasklist has no paths). `killProc`
+  terminates directly — closing the GUI window only hides it in the tray.
 - `guiProcesses` runs `/bin/ps` by absolute path: resolving it via `PATH` would
   let a missing or shadowed `ps` silently degrade the check to "no GUI found".
 - `killGUI` returns true only when **every** GUI process was ended. A partial
   success is a failure — one survivor still holds the client API.
 - All tests run offline: `go test ./...` needs no VPN and no Cisco client.
-  `connect()` is exercised end-to-end against `testdata/fakevpn.sh`, which
+  `connect()` is exercised end-to-end against the `testdata/fakevpn` Go fake, which
   `startPTY` runs in place of the real binary.
 
 ## When changing prompt handling

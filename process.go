@@ -21,13 +21,9 @@ package main
 // /Applications/Cisco/ prefix, not from the exclusion list being exhaustive.
 
 import (
-	"errors"
-	"os/exec"
 	"path"
 	"strconv"
 	"strings"
-	"syscall"
-	"time"
 )
 
 type proc struct {
@@ -99,36 +95,53 @@ func parseGUIProcs(psOut string) []proc {
 	return out
 }
 
-func guiProcesses() []proc {
-	// Absolute path: a PATH that lacks or shadows `ps` would otherwise silently
-	// degrade the GUI check to "none found".
-	out, err := exec.Command("/bin/ps", "-Ao", "pid,comm").Output()
-	if err != nil {
-		info("warning: could not list processes to check for the GUI client: %v", err)
-		return nil
-	}
-	return parseGUIProcs(string(out))
-}
+// --- Windows -----------------------------------------------------------------
+//
+// The Windows GUI is csc_ui.exe (Secure Client 5.x) or vpnui.exe (AnyConnect
+// 4.x). Like on macOS, a name alone is not enough: the executable must sit in a
+// Cisco directory under Program Files. The agent service (vpnagent.exe /
+// csc_vpnagent.exe) has neither name, so it can never be selected.
 
-// killProc asks the process to quit, then insists. syscall.Kill is used rather
-// than pkill so there is no pattern matching that could select the wrong
-// process. The GUI runs as the logged-in user, so no privileges are needed.
-func killProc(pid int) error {
-	if pid <= 0 {
-		return errors.New("killProc: pid must be positive")
-	}
-	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
-		return err
-	}
-	for i := 0; i < 30; i++ { // up to ~3s
-		time.Sleep(100 * time.Millisecond)
-		if err := syscall.Kill(pid, 0); err != nil {
-			if errors.Is(err, syscall.ESRCH) {
-				return nil // it is gone
-			}
-			// Any other error (e.g. EPERM) means the process still exists, so keep polling
-			continue
+var winGUINames = []string{"csc_ui.exe", "vpnui.exe"}
+
+func isWinGUIProcess(exe string) bool {
+	low := strings.ToLower(strings.ReplaceAll(exe, "/", `\`))
+	base := low[strings.LastIndexByte(low, '\\')+1:]
+	named := false
+	for _, n := range winGUINames {
+		if base == n {
+			named = true
 		}
 	}
-	return syscall.Kill(pid, syscall.SIGKILL)
+	if !named {
+		return false
+	}
+	// <drive>:\Program Files\... or <drive>:\Program Files (x86)\..., and a
+	// \Cisco\ directory component somewhere below it.
+	return len(low) > 3 && low[1:3] == `:\` &&
+		strings.HasPrefix(low[3:], `program files`) &&
+		strings.Contains(low, `\cisco\`)
+}
+
+// parseWinGUIProcs reads "<pid>\t<path>" lines, as printed by the PowerShell
+// query in proc_windows.go. A process whose path could not be read (empty) is
+// skipped: without a path the directory rule cannot be applied.
+func parseWinGUIProcs(out string) []proc {
+	var procs []proc
+	for _, line := range strings.Split(out, "\n") {
+		pidStr, exe, ok := strings.Cut(strings.TrimSpace(line), "\t")
+		if !ok {
+			continue
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(pidStr))
+		if err != nil || pid <= 0 {
+			continue
+		}
+		exe = strings.TrimSpace(exe)
+		if exe == "" || !isWinGUIProcess(exe) {
+			continue
+		}
+		procs = append(procs, proc{pid: pid, path: exe})
+	}
+	return procs
 }

@@ -10,6 +10,7 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"os/exec"
 	"syscall"
@@ -67,7 +68,7 @@ func openPTY() (master, slave *os.File, err error) {
 
 // startPTY launches name+args attached to a new pty and returns the master end.
 // The caller reads/writes master to drive the child's terminal.
-func startPTY(name string, args ...string) (*os.File, *exec.Cmd, error) {
+func startPTY(name string, args ...string) (io.ReadWriteCloser, child, error) {
 	master, slave, err := openPTY()
 	if err != nil {
 		return nil, nil, err
@@ -84,5 +85,5 @@ func startPTY(name string, args ...string) (*os.File, *exec.Cmd, error) {
 		return nil, nil, err
 	}
 	slave.Close() // child holds it; parent only needs the master
-	return master, cmd, nil
+	return master, cmdChild{cmd}, nil
 }

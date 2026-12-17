@@ -1,0 +1,76 @@
+# Tests on both supported platforms, plus a smoke test of each installer
+# against archives built from this commit. Also called by release.yml, so a
+# release is only published from a commit that passes here.
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_call:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      # Go 1.21 binaries lack LC_UUID, which current macOS dyld refuses to
+      # load; build with the newest release, never the go.mod minimum.
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false # no go.sum: the module has no dependencies
+
+      - name: Vet
+        run: go vet ./...
+
+      # On Windows this drives connect() end to end through a real pseudo
+      # console (ConPTY), against the fake client in testdata/fakevpn.
+      - name: Test
+        run: go test -v -count=1 ./...
+
+      - name: Installer smoke test (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          scripts/dist.sh 0.0.0-ci
+          export HOME="$RUNNER_TEMP/home" && mkdir -p "$HOME"
+          ANYCONNECT_DOWNLOAD="file://$PWD/dist" sh install.sh
+          "$HOME/.local/bin/anyconnect" --version | grep -qx 0.0.0-ci
+          "$HOME/.local/bin/anyconnect" list
+
+      # Windows PowerShell 5.1, the version every Windows machine has. The
+      # archive is built here the same way scripts/dist.sh builds it.
+      - name: Installer smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dist = Join-Path $env:RUNNER_TEMP 'dist'
+          $stage = Join-Path $env:RUNNER_TEMP 'stage'
+          New-Item -ItemType Directory -Force $dist, $stage | Out-Null
+          $env:CGO_ENABLED = '0'
+          go build -trimpath -ldflags "-s -w -X main.version=0.0.0-ci" -o (Join-Path $stage 'anyconnect.exe') .
+          if ($LASTEXITCODE) { throw 'go build failed' }
+          Copy-Item config.example.ini, README.md $stage
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath (Join-Path $dist 'anyconnect_windows_amd64.zip')
+          $hash = (Get-FileHash -Algorithm SHA256 (Join-Path $dist 'anyconnect_windows_amd64.zip')).Hash.ToLower()
+          Set-Content (Join-Path $dist 'checksums.txt') "$hash  anyconnect_windows_amd64.zip"
+
+          $server = Start-Process python -ArgumentList '-m', 'http.server', '8765', '--directory', $dist -PassThru
+          Start-Sleep 3
+          try {
+            $env:ANYCONNECT_DOWNLOAD = 'http://127.0.0.1:8765'
+            $env:ANYCONNECT_BIN_DIR = Join-Path $env:RUNNER_TEMP 'bin'
+            Get-Content -Raw install.ps1 | Invoke-Expression
+            $v = & (Join-Path $env:ANYCONNECT_BIN_DIR 'anyconnect.exe') --version
+            if ($v -ne '0.0.0-ci') { throw "installed version is '$v'" }
+            & (Join-Path $env:ANYCONNECT_BIN_DIR 'anyconnect.exe') list
+            if ($LASTEXITCODE) { throw "anyconnect list exited $LASTEXITCODE" }
+          } finally {
+            Stop-Process -Id $server.Id -Force
+          }

@@ -1,4 +1,5 @@
-// Command anyconnect drives the Cisco Secure Client `vpn` CLI non-interactively:
+// Command anyconnect drives the Cisco Secure Client CLI (`vpn` on macOS,
+// `vpncli.exe` on Windows) non-interactively:
 // it reads a profile from an INI config and auto-answers the interactive prompts
 // (group / username / password / one-time passcode / certificate trust) so that
 // connecting to a VPN becomes a single command, e.g. `anyconnect bdf`.
@@ -34,11 +35,6 @@ var exampleConfig string
 
 // version is overwritten at build time via -ldflags "-X main.version=...".
 var version = "dev"
-
-var vpnCandidates = []string{
-	"/opt/cisco/secureclient/bin/vpn",
-	"/opt/cisco/anyconnect/bin/vpn",
-}
 
 // defaultConnectTimeout is used when a profile does not set `timeout`.
 const defaultConnectTimeout = 90 * time.Second
@@ -89,11 +85,11 @@ func configCandidates() []string {
 
 func findVPN() string {
 	for _, p := range vpnCandidates {
-		if fi, err := os.Stat(p); err == nil && fi.Mode()&0o111 != 0 {
+		if fi, err := os.Stat(p); err == nil && isExecutable(fi) {
 			return p
 		}
 	}
-	die(1, "Cisco Secure Client `vpn` not found in:\n  %s",
+	die(1, "the Cisco Secure Client CLI was not found in:\n  %s",
 		strings.Join(vpnCandidates, "\n  "))
 	return ""
 }
@@ -129,6 +125,9 @@ func findConfig(create bool) string {
 }
 
 func warnIfWorldReadable(path string) {
+	if !checkConfigPerms {
+		return
+	}
 	if fi, err := os.Stat(path); err == nil && fi.Mode().Perm()&0o077 != 0 {
 		info("warning: %s is %o (contains plaintext passwords). Run: chmod 600 %s",
 			path, fi.Mode().Perm(), path)
@@ -575,15 +574,13 @@ func holdFrom(raw string, secrets []string) int {
 // cmd.Wait() block forever and the timeout is never reported. Killing the
 // `vpn` CLI does not drop an established tunnel — the tunnel belongs to the
 // root vpnagentd daemon — so this is safe on the success path too.
-func waitOrKill(cmd *exec.Cmd, grace time.Duration) {
+func waitOrKill(proc child, grace time.Duration) {
 	done := make(chan struct{})
-	go func() { _ = cmd.Wait(); close(done) }()
+	go func() { _ = proc.Wait(); close(done) }()
 	select {
 	case <-done:
 	case <-time.After(grace):
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
+		_ = proc.Kill()
 		<-done
 	}
 }
@@ -592,7 +589,7 @@ func connect(vpn string, p *profile, verbose bool) error {
 	secrets := []string{p.password, p.secret}
 	info("connecting profile [%s] -> %s", p.name, p.url)
 
-	master, cmd, err := startPTY(vpn, "connect", p.url)
+	master, proc, err := startPTY(vpn, "connect", p.url)
 	if err != nil {
 		return failf(1, "could not start vpn: %v", err)
 	}
@@ -634,6 +631,7 @@ func connect(vpn string, p *profile, verbose bool) error {
 	}()
 
 	var transcript streamScrubber
+	var plain termStripper
 
 	var buf strings.Builder
 	st := &pstate{}
@@ -650,7 +648,7 @@ loop:
 			if c.err != nil {
 				break loop // child closed the pty (likely exited)
 			}
-			text := string(c.data)
+			text := plain.push(string(c.data))
 			if verbose {
 				fmt.Print(transcript.push(text, secrets))
 			}
@@ -677,7 +675,7 @@ loop:
 					// generated would otherwise land in the -v transcript.
 					secrets = append(secrets, r.line)
 				}
-				master.WriteString(r.line + "\n")
+				_, _ = io.WriteString(master, r.line+enterKey)
 				buf.Reset()
 				if st.fatal != "" {
 					result = "fatal"
@@ -694,7 +692,7 @@ loop:
 	if verbose {
 		fmt.Print(transcript.flush(secrets))
 	}
-	waitOrKill(cmd, 3*time.Second)
+	waitOrKill(proc, 3*time.Second)
 
 	switch result {
 	case "conflict":

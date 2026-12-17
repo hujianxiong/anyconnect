@@ -1,8 +1,10 @@
 # anyconnect
 
-One-command Cisco Secure Client (AnyConnect) VPN connector for macOS.
+One-command Cisco Secure Client (AnyConnect) VPN connector for macOS and
+Windows.
 
-The official client ships a CLI at `/opt/cisco/secureclient/bin/vpn`, but every
+The official client ships a CLI (`/opt/cisco/secureclient/bin/vpn` on macOS,
+`vpncli.exe` on Windows), but every
 connect makes you type the server, username, password and one-time passcode by
 hand. `anyconnect` reads those from a profile and **auto-answers the prompts**,
 so connecting becomes:
@@ -16,8 +18,12 @@ dependencies** (no Python or anything else required).
 
 ## Install
 
-No administrator rights needed (works on MDM-managed Macs) — installs into
-`~/.local/bin` from the latest GitHub release:
+Both installers need **no administrator rights** (they work on MDM-managed
+machines): they install from the latest GitHub release into your own profile.
+
+### macOS
+
+Installs into `~/.local/bin`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hujianxiong/anyconnect/main/install.sh | sh
@@ -30,7 +36,27 @@ changes the install directory. If `~/.local/bin` is not on your `PATH` the
 script prints the line to add to your shell profile. Uninstall with
 `rm ~/.local/bin/anyconnect`.
 
-Then:
+### Windows
+
+In PowerShell (Windows 10 1809 or later):
+
+```powershell
+irm https://raw.githubusercontent.com/hujianxiong/anyconnect/main/install.ps1 | iex
+```
+
+It picks the x64 or ARM64 build, verifies its SHA-256, installs
+`anyconnect.exe` into `%LOCALAPPDATA%\Programs\anyconnect`, adds that to your
+user `PATH`, and creates `%USERPROFILE%\.anyconnectconfig.ini` if missing. The
+same `ANYCONNECT_VERSION` / `ANYCONNECT_BIN_DIR` options apply (set them with
+`$env:ANYCONNECT_VERSION = 'v1.3.0'` first). Uninstall by deleting that folder
+and removing it from your user `PATH`.
+
+The binary is not code-signed. A plain install runs it fine, but a machine
+whose policy only allows signed or allow-listed programs (AppLocker / WDAC on
+Windows, Santa on macOS) will block it; that needs a signing certificate, not
+a different installer.
+
+### Then
 
 ```bash
 # edit ~/.anyconnectconfig.ini with your real passwords/secrets
@@ -44,12 +70,14 @@ notarize via the env vars at the top of that script to distribute it).
 
 ### Publishing a release
 
-Push a version tag; `.github/workflows/release.yml` runs the tests, builds
-`anyconnect_darwin_{arm64,amd64}.tar.gz` plus `checksums.txt`, and attaches
-them to a GitHub Release, which `install.sh` downloads from:
+Push a version tag; `.github/workflows/release.yml` runs the tests on macOS
+and Windows, builds `anyconnect_darwin_{arm64,amd64}.tar.gz`,
+`anyconnect_windows_{amd64,arm64}.zip` and `checksums.txt` with
+`scripts/dist.sh`, and attaches them to a GitHub Release, which the installers
+download from:
 
 ```bash
-git tag v1.2.0 && git push origin v1.2.0
+git tag v1.3.0 && git push origin v1.3.0
 ```
 
 ## Usage
@@ -93,8 +121,10 @@ to connect:
 - **The Cisco GUI client is running** — it holds an exclusive slot on the
   client API, so the CLI cannot connect. `anyconnect` offers to close it and
   continue; `-y` skips the question. Closing the GUI does not drop an
-  established tunnel, which belongs to the `vpnagentd` daemon. `vpnagentd` and
-  the socket-filter system extension are never touched.
+  established tunnel, which belongs to the `vpnagentd` daemon (the
+  `vpnagent` service on Windows). The daemon/service and the socket-filter
+  system extension are never touched. On Windows the GUI is `csc_ui.exe` /
+  `vpnui.exe`, matched only under `Program Files\...\Cisco\`.
 
 Success is decided by comparing the server actually connected to against the
 one the profile names — not by matching the client's output, whose wording
@@ -122,7 +152,7 @@ never reads as "authentication failed".
 ```bash
 go test ./...                 # offline: TOTP, decide(), client/process parsers,
                               # preflight branches, and connect() end-to-end
-                              # against testdata/fakevpn.sh
+                              # against the fake client in testdata/fakevpn
 go build -o anyconnect .      # local binary
 ./build-pkg.sh 1.0.0          # universal binary + .pkg installer (needs admin to install)
 ```
@@ -130,8 +160,10 @@ go build -o anyconnect .      # local binary
 ## How it works
 
 `anyconnect connect` runs `vpn connect <url>` on a pseudo-terminal (the Cisco
-client reads credentials from the tty, so a plain pipe won't do — the pty is
-implemented in pure stdlib in `pty_darwin.go`). A prompt-matching state machine
+client reads credentials from its console, so a plain pipe won't do). On macOS
+that is a pty (`pty_darwin.go`); on Windows a ConPTY pseudo console
+(`pty_windows.go`), whose VT escape sequences are stripped (`ansi.go`) before
+matching. Both are pure stdlib. A prompt-matching state machine
 (`decide()` in `main.go`) watches the output and replies to the group /
 username / password / passcode / certificate prompts as they appear — robust to
 servers that ask for different combinations, including numbered group menus and
@@ -140,5 +172,7 @@ separate second-password/OTP prompts. The TOTP code is computed in-process
 
 ## Security
 
-The config holds plaintext credentials; keep it `chmod 600`. `anyconnect` warns
-if the file is group/world-accessible and masks secrets in `-v` output.
+The config holds plaintext credentials; keep it `chmod 600` on macOS
+(`anyconnect` warns if it is group/world-accessible). On Windows it lives in
+your user profile, which only you can read by default. Secrets are masked in
+`-v` output.
